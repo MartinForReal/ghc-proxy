@@ -21,7 +21,7 @@ Windows). Generated on first run, with `--config`, or through the setup wizard.
 
 ```yaml
 # Schema version for migration/write-back behavior
-config_version: 6
+config_version: 7
 
 # Server settings
 address: 127.0.0.1
@@ -42,8 +42,8 @@ auto_upgrade: true
 # Model name mappings: exact (full match) and prefix (starts-with)
 model_mappings:
   exact:
-    opus: claude-opus-5
-    sonnet: claude-sonnet-5
+    opus: claude-opus-5.5
+    sonnet: claude-sonnet-5.5
     haiku: claude-haiku-4.5
   prefix:
     claude-sonnet-4-: claude-sonnet-5
@@ -64,6 +64,10 @@ upstream_read_timeout_seconds: 900
 # Optional: require this key on all LLM endpoints (Bearer / x-api-key /
 # x-goog-api-key). Omit or leave empty to disable authentication.
 # api_key: my-secret-key
+
+# Optional Codex-native {"models": [...]} catalog. Matching entries preserve
+# model_messages, tool mode, shell type, and other client metadata.
+# codex_model_catalog: /path/to/codex-models.json
 ```
 
 ### Model mappings
@@ -78,8 +82,8 @@ Exact matches take priority over prefix matches. Unmapped names pass through
 unchanged. Use the live catalog at `GET /v1/models` to discover valid targets.
 
 The built-in mappings point every Opus spelling at the newest generally
-available Opus — currently `claude-opus-5` — every Sonnet spelling at the
-newest Sonnet (`claude-sonnet-5`), and every Haiku spelling at
+available Opus — currently `claude-opus-5.5` — every Sonnet spelling at the
+newest Sonnet (`claude-sonnet-5.5`), and every Haiku spelling at
 `claude-haiku-4.5`. Anthropic writes the same version two ways (`4.8` and
 `4-8`), so both forms are listed.
 
@@ -108,12 +112,16 @@ this number; on the next start the proxy fills the missing properties with
 their default values and rewrites `config.yaml` automatically, preserving every
 value you have set. No flag is needed for this.
 
-**An upgrade only ever adds.** A model mapping already in the file keeps
+Schema upgrades normally only add fields. A model mapping already in the file keeps
 pointing where you told it to, even when a newer release changes the built-in
 default for that alias. There is no way to tell a mapping left at an old
 default apart from one deliberately pinned to that version, and pinning is
 common — so nothing existing is rewritten. To adopt the new defaults, run
 `--setup` or start it from built-in defaults with `--default`.
+
+The version 7 migration is the exception: it removes only the known generated
+Claude 5.0 prefixes that captured newer 5.x model ids, and updates only aliases
+still pointing at the old built-in 5.0 defaults. Custom targets remain untouched.
 
 Schema versions so far:
 
@@ -124,6 +132,7 @@ Schema versions so far:
 | 4 | Opus 5 and Sonnet 5 aliases |
 | 5 | Gemini CLI model mappings (`gemini-*` prefixes) |
 | 6 | Removed the retired GitHub Models settings from persisted configuration |
+| 7 | Fixed generated Claude 5 mappings so newer minor versions are not downgraded |
 
 `--update-config` remains for the other, non-schema write-backs (for example
 restoring the built-in `model_mappings` when the file has none).
@@ -185,6 +194,11 @@ Every config field has a `GHC_PROXY_*` override:
 | `GHC_PROXY_RATE_LIMIT_WAIT` | Wait instead of rejecting when limited (`true`/`1`) |
 | `GHC_PROXY_MANUAL_APPROVE` | Require manual approval per request (`true`/`1`) |
 | `GHC_PROXY_API_KEY` | Require this key on LLM endpoints (empty = disabled) |
+| `GHC_PROXY_CODEX_MODEL_CATALOG` | Codex-native model metadata template JSON |
+
+If an existing `config.yaml` cannot be read or parsed, startup now fails rather
+than silently running with defaults. A failed `POST /api/config/reload` leaves
+the current in-memory configuration active and returns `invalid_config`.
 
 Token-related variables (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`) are
 covered in [Getting Started](getting-started.md#authentication).

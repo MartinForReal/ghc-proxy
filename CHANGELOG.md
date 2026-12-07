@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-07
+
+### Added
+- Model discovery now exposes a stable `supported_apis` field so clients can
+  route models to chat completions, Responses, or Anthropic Messages without
+  trial requests.
+- Codex catalogs can use an operator-supplied native metadata template,
+  preserving per-model instructions and tool behavior while taking live model
+  limits and availability from Copilot.
+
+### Fixed
+- Claude Opus 5.5 and Sonnet 5.5 requests are no longer captured by broad 5.0
+  prefix mappings or silently downgraded. Existing generated mappings migrate
+  safely while custom mappings remain untouched.
+- Codex context windows now use Copilot's prompt-token limit instead of the
+  larger total context window.
+- Unsupported OpenAI endpoint errors now consistently use
+  `unsupported_api_for_model`.
+- Invalid existing configuration files fail startup, and failed runtime reloads
+  preserve the active configuration instead of silently disabling settings
+  such as endpoint authentication.
+
 ## [1.6.0] - 2026-11-25
 
 ### Changed

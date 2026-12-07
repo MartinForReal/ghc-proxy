@@ -699,6 +699,16 @@ async fn run_auto_upgrade(enabled: bool) {
     }
 }
 
+fn load_config_or_exit(write_back_on_migration: bool) -> config::Config {
+    match config::load_config_with_options(write_back_on_migration) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -758,7 +768,7 @@ async fn main() {
         return;
     }
     if cli.check_usage {
-        let mut cfg = config::load_config_with_options(cli.update_config);
+        let mut cfg = load_config_or_exit(cli.update_config);
         cfg.show_token = cfg.show_token || cli.show_token;
         let client = reqwest::Client::new();
         let Some(github_token) = auth::resolve_github_token(&client).await else {
@@ -786,7 +796,7 @@ async fn main() {
         let mut cfg = if cli.defaults {
             config::Config::default()
         } else {
-            config::load_config()
+            load_config_or_exit(false)
         };
         if let Some(addr) = cli.address.take() {
             cfg.address = addr;
@@ -860,10 +870,10 @@ async fn main() {
                 }
                 outcome.cfg
             }
-            None => config::load_config_with_options(write_back_on_migration),
+            None => load_config_or_exit(write_back_on_migration),
         }
     } else {
-        config::load_config_with_options(write_back_on_migration)
+        load_config_or_exit(write_back_on_migration)
     };
 
     // Apply CLI overrides (highest priority)

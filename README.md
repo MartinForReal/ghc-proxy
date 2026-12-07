@@ -45,6 +45,8 @@ file.
   context compaction trimming, `service_tier` nulling, unsupported-tool
   stripping). Codex model discovery is negotiated through its `client_version`
   query so per-model context windows come from the live Copilot catalog.
+  An optional `codex_model_catalog` template preserves Codex's model-native
+  instructions and tool metadata while Copilot supplies live limits.
 - **Anthropic-compatible** `/v1/messages` endpoint (direct passthrough when the
   upstream model supports it, otherwise translated through chat completions).
 - **Gemini-compatible** `/v1/models/{model}:generateContent`,
@@ -180,7 +182,7 @@ Config file: `~/.ghc-tunnel/config.yaml` (`%APPDATA%/ghc-tunnel/config.yaml`
 on Windows). It is generated on first run or with `--config`.
 
 ```yaml
-config_version: 6
+config_version: 7
 address: 127.0.0.1
 port: 8314
 debug: false
@@ -191,8 +193,8 @@ copilot_version: "0.48.1"
 auto_upgrade: true                  # self-update on startup; false to disable
 model_mappings:
   exact:
-    opus: claude-opus-5
-    sonnet: claude-sonnet-5
+    opus: claude-opus-5.5
+    sonnet: claude-sonnet-5.5
     haiku: claude-haiku-4.5
   prefix:
     claude-sonnet-4-: claude-sonnet-5
@@ -205,6 +207,9 @@ upstream_read_timeout_seconds: 900   # max silence from upstream; 0 disables
 # Optional: require this key on all LLM endpoints (Bearer / x-api-key /
 # x-goog-api-key). Omit or leave empty to disable authentication.
 # api_key: my-secret-key
+
+# Optional: Codex-native {"models": [...]} catalog used as metadata templates.
+# codex_model_catalog: /path/to/codex-models.json
 ```
 
 ## API Endpoints
@@ -214,7 +219,7 @@ upstream_read_timeout_seconds: 900   # max silence from upstream; 0 disables
 | `POST /v1/chat/completions` | OpenAI chat completions |
 | `POST /v1/responses` | OpenAI responses API (Codex) |
 | `GET /v1/responses` *(with `Upgrade: websocket`)* | Responses API over WebSocket, for models advertising `ws:/responses` |
-| `GET /v1/models` | List available models; returns Codex-native metadata when `client_version` is present |
+| `GET /v1/models` | List models with `supported_apis`; returns Codex-native metadata when `client_version` is present |
 | `GET /v1/models/{model}` | Retrieve a single model (aliases resolved) |
 | `POST /v1/messages` | Anthropic messages API |
 | `POST /v1/messages/count_tokens` | Anthropic token counting (local estimate fallback) |

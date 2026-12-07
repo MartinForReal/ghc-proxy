@@ -787,6 +787,24 @@ fn filter_tools_by_frequency(tools: &Value, _frequency_threshold: f64, max_tools
 // Models
 // ---------------------------------------------------------------------------
 
+fn supported_apis(model: &Value) -> Vec<&'static str> {
+    let endpoints = model.get("supported_endpoints").and_then(Value::as_array);
+    let supports = |endpoint| {
+        endpoints.is_some_and(|items| items.iter().any(|item| item.as_str() == Some(endpoint)))
+    };
+    let mut apis = Vec::new();
+    if supports("/chat/completions") {
+        apis.push("chat_completions");
+    }
+    if supports("/responses") {
+        apis.push("responses");
+    }
+    if supports("/v1/messages") {
+        apis.push("anthropic_messages");
+    }
+    apis
+}
+
 async fn get_models(
     State(state): State<SharedState>,
     Query(params): Query<HashMap<String, String>>,
@@ -802,7 +820,19 @@ async fn get_models(
     }
     let models = state.models.read().await;
     if params.contains_key("client_version") {
-        return Json(codex_models_response(models.as_ref())).into_response();
+        let template = match state.config_snapshot().codex_model_catalog {
+            Some(path) => match std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read Codex model catalog at {path}: {e}"))
+                .and_then(|contents| {
+                    serde_json::from_str::<Value>(&contents)
+                        .map_err(|e| format!("Failed to parse Codex model catalog at {path}: {e}"))
+                }) {
+                Ok(template) => Some(template),
+                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+            },
+            None => None,
+        };
+        return Json(codex_models_response(models.as_ref(), template.as_ref())).into_response();
     }
     let data: Vec<Value> = models
         .as_ref()
@@ -835,6 +865,7 @@ async fn get_models(
                             .cloned()
                             .unwrap_or(Value::Null),
                         "supports_1m_context": supports_1m,
+                        "supported_apis": supported_apis(m),
                     })
                 })
                 .collect()
@@ -843,7 +874,7 @@ async fn get_models(
     Json(json!({"object": "list", "data": data, "has_more": false})).into_response()
 }
 
-fn codex_models_response(catalog: Option<&Value>) -> Value {
+fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> Value {
     let models: Vec<Value> = catalog
         .and_then(|m| m.get("data"))
         .and_then(|d| d.as_array())
@@ -863,7 +894,10 @@ fn codex_models_response(catalog: Option<&Value>) -> Value {
                     let slug = model.get("id")?.as_str()?;
                     let capabilities = model.get("capabilities")?;
                     let limits = capabilities.get("limits")?;
-                    let context_window = limits.get("max_context_window_tokens")?.as_u64()?;
+                    let context_window = limits
+                        .get("max_prompt_tokens")
+                        .or_else(|| limits.get("max_context_window_tokens"))?
+                        .as_u64()?;
                     let supports = capabilities.get("supports");
                     let parallel_tools = supports
                         .and_then(|s| s.get("parallel_tool_calls"))
@@ -902,15 +936,15 @@ fn codex_models_response(catalog: Option<&Value>) -> Value {
                         input_modalities.push(json!("image"));
                     }
 
-                    Some(json!({
+                    let fallback = json!({
                         "slug": slug,
                         "display_name": model.get("name").cloned().unwrap_or_else(|| json!(slug)),
                         "description": model
                             .get("policy")
                             .and_then(|p| p.get("terms"))
                             .cloned(),
-                        "default_reasoning_level": default_reasoning,
-                        "supported_reasoning_levels": reasoning_efforts,
+                        "default_reasoning_level": default_reasoning.clone(),
+                        "supported_reasoning_levels": reasoning_efforts.clone(),
                         "shell_type": "shell_command",
                         "visibility": if model.get("model_picker_enabled").and_then(Value::as_bool).unwrap_or(false) {
                             "list"
@@ -936,10 +970,54 @@ fn codex_models_response(catalog: Option<&Value>) -> Value {
                         "max_context_window": context_window,
                         "effective_context_window_percent": 95,
                         "experimental_supported_tools": [],
-                        "input_modalities": input_modalities,
+                        "input_modalities": input_modalities.clone(),
                         "supports_search_tool": true,
                         "use_responses_lite": false,
-                    }))
+                    });
+                    let mut entry = template
+                        .and_then(|catalog| catalog.get("models"))
+                        .and_then(Value::as_array)
+                        .and_then(|models| {
+                            models.iter().find(|candidate| {
+                                candidate.get("slug").and_then(Value::as_str) == Some(slug)
+                            })
+                        })
+                        .cloned()
+                        .unwrap_or(fallback);
+                    let object = entry.as_object_mut()?;
+                    object.insert("slug".into(), json!(slug));
+                    object.insert(
+                        "display_name".into(),
+                        model.get("name").cloned().unwrap_or_else(|| json!(slug)),
+                    );
+                    object.insert(
+                        "default_reasoning_level".into(),
+                        default_reasoning.unwrap_or(Value::Null),
+                    );
+                    object.insert(
+                        "supported_reasoning_levels".into(),
+                        Value::Array(reasoning_efforts),
+                    );
+                    object.insert(
+                        "visibility".into(),
+                        json!(if model
+                            .get("model_picker_enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "list"
+                        } else {
+                            "hide"
+                        }),
+                    );
+                    object.insert("supported_in_api".into(), json!(true));
+                    object.insert("priority".into(), json!(priority));
+                    object.insert("supports_parallel_tool_calls".into(), json!(parallel_tools));
+                    object.insert("supports_image_detail_original".into(), json!(vision));
+                    object.insert("context_window".into(), json!(context_window));
+                    object.insert("max_context_window".into(), json!(context_window));
+                    object.insert("input_modalities".into(), Value::Array(input_modalities));
+                    Some(entry)
                 })
                 .collect()
         })
@@ -1002,6 +1080,7 @@ async fn get_model(State(state): State<SharedState>, Path(model_id): Path<String
         "display_name": entry.get("name").cloned().or_else(|| entry.get("id").cloned()).unwrap_or(Value::Null),
         "capabilities": entry.get("capabilities").cloned().unwrap_or(Value::Null),
         "supported_endpoints": entry.get("supported_endpoints").cloned().unwrap_or(Value::Null),
+        "supported_apis": supported_apis(&entry),
     }))
     .into_response()
 }
@@ -1235,7 +1314,7 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
                 "error": {
                     "message": format!("Model '{original_model}' does not support the /v1/responses endpoint."),
                     "type": "invalid_request_error",
-                    "code": "unsupported_model"
+                    "code": "unsupported_api_for_model"
                 }
             })),
         )
@@ -4102,7 +4181,23 @@ async fn metrics_openmetrics(State(state): State<SharedState>) -> Response {
 }
 
 async fn api_reload_config(State(state): State<SharedState>) -> Response {
-    let cfg = state.reload_config();
+    let cfg = match state.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": {
+                        "message": e,
+                        "type": "invalid_request_error",
+                        "code": "invalid_config"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
     Json(json!({
         "ok": true,
         "config_path": state.config_path(),
@@ -5106,7 +5201,24 @@ mod tests {
     }
 
     #[test]
-    fn codex_catalog_uses_copilot_context_window() {
+    fn public_model_metadata_exposes_supported_api_families() {
+        let model = json!({
+            "supported_endpoints": [
+                "/chat/completions",
+                "/responses",
+                "/v1/messages",
+                "ws:/responses"
+            ]
+        });
+        assert_eq!(
+            supported_apis(&model),
+            vec!["chat_completions", "responses", "anthropic_messages"]
+        );
+        assert!(supported_apis(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn codex_catalog_uses_copilot_prompt_limit() {
         let catalog = json!({
             "data": [
                 {
@@ -5115,7 +5227,10 @@ mod tests {
                     "model_picker_enabled": true,
                     "supported_endpoints": ["/responses", "ws:/responses"],
                     "capabilities": {
-                        "limits": {"max_context_window_tokens": 1_050_000},
+                        "limits": {
+                            "max_context_window_tokens": 1_050_000,
+                            "max_prompt_tokens": 922_000
+                        },
                         "supports": {
                             "parallel_tool_calls": true,
                             "reasoning_effort": ["low", "medium", "high"],
@@ -5133,14 +5248,53 @@ mod tests {
             ]
         });
 
-        let response = codex_models_response(Some(&catalog));
+        let response = codex_models_response(Some(&catalog), None);
         assert_eq!(response["models"].as_array().unwrap().len(), 1);
         let model = &response["models"][0];
         assert_eq!(model["slug"], "gpt-5.6-sol");
-        assert_eq!(model["context_window"], 1_050_000);
-        assert_eq!(model["max_context_window"], 1_050_000);
+        assert_eq!(model["context_window"], 922_000);
+        assert_eq!(model["max_context_window"], 922_000);
         assert_eq!(model["effective_context_window_percent"], 95);
         assert_eq!(model["visibility"], "list");
+    }
+
+    #[test]
+    fn codex_catalog_preserves_model_native_metadata_template() {
+        let catalog = json!({
+            "data": [{
+                "id": "gpt-test",
+                "name": "GPT Test",
+                "model_picker_enabled": true,
+                "supported_endpoints": ["/responses"],
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200_000,
+                        "max_prompt_tokens": 180_000
+                    },
+                    "supports": {"reasoning_effort": ["medium"]}
+                }
+            }]
+        });
+        let template = json!({
+            "models": [{
+                "slug": "gpt-test",
+                "model_messages": {
+                    "instructions_template": "full model-native instructions"
+                },
+                "shell_type": "local",
+                "use_responses_lite": true
+            }]
+        });
+
+        let response = codex_models_response(Some(&catalog), Some(&template));
+        let model = &response["models"][0];
+        assert_eq!(
+            model["model_messages"]["instructions_template"],
+            "full model-native instructions"
+        );
+        assert_eq!(model["shell_type"], "local");
+        assert_eq!(model["use_responses_lite"], true);
+        assert_eq!(model["context_window"], 180_000);
     }
 
     #[test]

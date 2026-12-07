@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Default VS Code version string sent in upstream request headers.
 ///
@@ -21,23 +21,18 @@ pub const COPILOT_VERSION: &str = "0.48.1";
 /// Config schema version used to detect when defaults/options changed and a
 /// persisted config should be rewritten with migrated values.
 ///
-/// Bumped to 6 to remove the retired GitHub Models settings from persisted
-/// configuration.
-pub const CONFIG_VERSION: u32 = 6;
+/// Bumped to 7 to remove generated Claude 5.0 mappings that capture newer
+/// minor versions such as 5.5.
+pub const CONFIG_VERSION: u32 = 7;
 
 /// Default model name that Claude "opus" requests are mapped to.
 ///
-/// The catalog carries `claude-opus-4.6` through `claude-opus-5`; this is the
-/// newest generally-available one, and it matches 4.8 on every published
-/// capability -- 1M context, 64k output, billing multiplier 1, vision.
-pub const DEFAULT_OPUS: &str = "claude-opus-5";
+/// The current Copilot catalog spelling for the newest Opus tier.
+pub const DEFAULT_OPUS: &str = "claude-opus-5.5";
 /// Default model name that Claude "sonnet" requests are mapped to.
 ///
-/// The catalog carries `claude-sonnet-5` alongside `claude-opus-5`; unlike the
-/// Opus aliases, a Sonnet spelling resolves to the newest Sonnet rather than
-/// being folded into Opus, since a caller that asked for the mid tier expects
-/// its cost and rate limits, not the top one's.
-pub const DEFAULT_SONNET: &str = "claude-sonnet-5";
+/// A Sonnet spelling stays in the mid tier rather than being folded into Opus.
+pub const DEFAULT_SONNET: &str = "claude-sonnet-5.5";
 /// Default model name that Claude "haiku" requests are mapped to.
 pub const DEFAULT_HAIKU: &str = "claude-haiku-4.5";
 /// Default model name that Gemini requests are mapped to.
@@ -191,6 +186,11 @@ pub struct Config {
     /// `None`/empty, authentication is disabled and all requests are accepted.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Optional Codex-native model catalog JSON. Matching entries are used as
+    /// metadata templates while Copilot remains authoritative for availability,
+    /// context limits, reasoning levels, and visibility.
+    #[serde(default)]
+    pub codex_model_catalog: Option<String>,
 }
 
 fn default_address() -> String {
@@ -259,6 +259,7 @@ impl Default for Config {
             rate_limit_wait: false,
             manual_approve: false,
             api_key: None,
+            codex_model_catalog: None,
         }
     }
 }
@@ -295,6 +296,8 @@ pub fn default_model_mappings() -> ModelMappings {
     }
     exact.insert("sonnet".to_string(), sonnet.clone());
     exact.insert("haiku".to_string(), haiku.clone());
+    exact.insert("claude-opus-5-5".to_string(), opus.clone());
+    exact.insert("claude-sonnet-5-5".to_string(), sonnet.clone());
 
     // Every spelling of a Claude model resolves to the current best one in its
     // own tier. The list is exhaustive rather than pattern-based because a
@@ -506,6 +509,7 @@ pub fn render_config_yaml(cfg: &Config) -> String {
         || cfg.rate_limit_wait
         || cfg.manual_approve
         || cfg.api_key.is_some()
+        || cfg.codex_model_catalog.is_some()
     {
         s.push('\n');
         s.push_str("# Diagnostics & request controls\n");
@@ -530,6 +534,12 @@ pub fn render_config_yaml(cfg: &Config) -> String {
                     "# API key required on LLM endpoints (Bearer / x-api-key / x-goog-api-key)\n",
                 );
                 let _ = writeln!(s, "api_key: {}", yaml_scalar(key));
+            }
+        }
+        if let Some(ref path) = cfg.codex_model_catalog {
+            if !path.is_empty() {
+                s.push_str("# Codex-native catalog used as per-model metadata templates\n");
+                let _ = writeln!(s, "codex_model_catalog: {}", yaml_scalar(path));
             }
         }
     }
@@ -566,69 +576,51 @@ pub fn generate_default_config() -> std::io::Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+fn read_config_file(path: &Path, write_back_on_migration: bool) -> Result<Config, String> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read config file at {}: {e}", path.display()))?;
+    let mut cfg = serde_norway::from_str::<Config>(&contents)
+        .map_err(|e| format!("Failed to parse config file at {}: {e}", path.display()))?;
+    let mut needs_write_back = false;
+    if cfg.model_mappings.exact.is_empty() && cfg.model_mappings.prefix.is_empty() {
+        cfg.model_mappings = default_model_mappings();
+        needs_write_back = true;
+    }
+    let version_upgraded = migrate_config(&mut cfg);
+    if version_upgraded {
+        needs_write_back = true;
+    }
+    if needs_write_back && (write_back_on_migration || version_upgraded) {
+        if let Err(e) = std::fs::write(path, render_config_yaml(&cfg)) {
+            tracing::warn!(
+                "Failed to persist migrated config to {}: {e}",
+                path.display()
+            );
+        }
+    }
+    tracing::info!("✓ Configuration loaded from: {}", path.display());
+    Ok(cfg)
+}
+
 /// Loads configuration from `config.yaml`, generating a default file first if
-/// none exists. Falls back to built-in defaults on any parse error.
+/// none exists. Existing unreadable or invalid files are errors because
+/// silently replacing them can drop security-sensitive settings such as
+/// `api_key`.
 /// Environment variables can override config file values with the prefix `GHC_PROXY_`.
 ///
 /// When `write_back_on_migration` is true, migrated config values are persisted
 /// to disk. Otherwise migrations are applied only in-memory for this process.
-pub fn load_config_with_options(write_back_on_migration: bool) -> Config {
+pub fn load_config_with_options(write_back_on_migration: bool) -> Result<Config, String> {
     let path = config_path();
     if !path.exists() {
-        if let Err(e) = generate_default_config() {
-            tracing::warn!("Failed to generate default config: {e}");
-        }
+        generate_default_config().map_err(|e| {
+            format!(
+                "Failed to generate default config at {}: {e}",
+                path.display()
+            )
+        })?;
     }
-    let mut cfg = match std::fs::read_to_string(&path) {
-        Ok(contents) => match serde_norway::from_str::<Config>(&contents) {
-            Ok(mut cfg) => {
-                let mut needs_write_back = false;
-                if cfg.model_mappings.exact.is_empty() && cfg.model_mappings.prefix.is_empty() {
-                    cfg.model_mappings = default_model_mappings();
-                    needs_write_back = true;
-                }
-                // A schema-version bump means this release added or changed
-                // properties. Persist the re-rendered document unconditionally
-                // so the file on disk gains the new keys with their defaults,
-                // instead of waiting for an explicit `--update-config` run.
-                let version_upgraded = migrate_config(&mut cfg);
-                if version_upgraded {
-                    needs_write_back = true;
-                }
-                if needs_write_back && (write_back_on_migration || version_upgraded) {
-                    if let Err(e) = write_config(&cfg) {
-                        tracing::warn!(
-                            "Failed to persist migrated config to {}: {e}",
-                            path.display()
-                        );
-                    }
-                }
-                tracing::info!("✓ Configuration loaded from: {}", path.display());
-                cfg
-            }
-            Err(e) => {
-                tracing::error!("Failed to parse config file at {}: {}", path.display(), e);
-                tracing::warn!("Using default configuration values. Fix the config file to use custom settings.");
-                let cfg = Config::default();
-                if write_back_on_migration {
-                    if let Err(write_err) = write_config(&cfg) {
-                        tracing::warn!(
-                            "Failed to rebuild corrupted config at {}: {write_err}",
-                            path.display()
-                        );
-                    } else {
-                        tracing::info!("✓ Rebuilt corrupted config file at {}", path.display());
-                    }
-                }
-                cfg
-            }
-        },
-        Err(e) => {
-            tracing::debug!("Could not read config file at {}: {}", path.display(), e);
-            tracing::info!("Using default configuration values");
-            Config::default()
-        }
-    };
+    let mut cfg = read_config_file(&path, write_back_on_migration)?;
 
     // Apply environment variable overrides
     if let Ok(val) = std::env::var("GHC_PROXY_ADDRESS") {
@@ -778,12 +770,17 @@ pub fn load_config_with_options(write_back_on_migration: bool) -> Config {
         }
         tracing::info!("API key auth enabled via GHC_PROXY_API_KEY");
     }
+    if let Ok(val) = std::env::var("GHC_PROXY_CODEX_MODEL_CATALOG") {
+        let trimmed = val.trim();
+        cfg.codex_model_catalog = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        tracing::info!("✓ Overriding codex_model_catalog from GHC_PROXY_CODEX_MODEL_CATALOG");
+    }
 
-    cfg
+    Ok(cfg)
 }
 
 /// Read-only configuration load used by default runtime paths.
-pub fn load_config() -> Config {
+pub fn load_config() -> Result<Config, String> {
     load_config_with_options(false)
 }
 
@@ -886,6 +883,42 @@ fn migrate_config(cfg: &mut Config) -> bool {
             .or_insert_with(|| DEFAULT_GEMINI_PRO.to_string());
     }
 
+    if cfg.config_version < 7 {
+        // Schema 4 seeded broad Claude 5 prefixes pointing at 5.0. Remove only
+        // those generated values so concrete 5.5 ids are not captured while
+        // preserving every hand-written mapping.
+        for (prefix, old_target) in [
+            ("claude-opus-5-", "claude-opus-5"),
+            ("claude-opus-5", "claude-opus-5"),
+            ("claude-sonnet-5-", "claude-sonnet-5"),
+            ("claude-sonnet-5", "claude-sonnet-5"),
+        ] {
+            if cfg.model_mappings.prefix.get(prefix).map(String::as_str) == Some(old_target) {
+                cfg.model_mappings.prefix.remove(prefix);
+            }
+        }
+        for (alias, old_target, new_target) in [
+            ("opus", "claude-opus-5", DEFAULT_OPUS),
+            ("opus5", "claude-opus-5", DEFAULT_OPUS),
+            ("5[1m]", "claude-opus-5", DEFAULT_OPUS),
+            ("sonnet", "claude-sonnet-5", DEFAULT_SONNET),
+        ] {
+            if cfg.model_mappings.exact.get(alias).map(String::as_str) == Some(old_target) {
+                cfg.model_mappings
+                    .exact
+                    .insert(alias.to_string(), new_target.to_string());
+            }
+        }
+        cfg.model_mappings
+            .exact
+            .entry("claude-opus-5-5".to_string())
+            .or_insert_with(|| DEFAULT_OPUS.to_string());
+        cfg.model_mappings
+            .exact
+            .entry("claude-sonnet-5-5".to_string())
+            .or_insert_with(|| DEFAULT_SONNET.to_string());
+    }
+
     // Any older schema version is lifted to the current one; the caller
     // persists the re-rendered document so newly introduced properties appear
     // on disk with their defaults.
@@ -966,6 +999,18 @@ mod tests {
         // it must always re-parse.
         let yaml = default_config_yaml();
         serde_norway::from_str::<Config>(&yaml).expect("default config re-parses");
+    }
+
+    #[test]
+    fn invalid_existing_config_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "ghc-proxy-invalid-config-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "model_mappings:\nmodel_mappings:\n").unwrap();
+        let error = read_config_file(&path, false).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("Failed to parse config file"));
     }
 
     #[test]
@@ -1107,6 +1152,45 @@ mod tests {
                 .get("gemini-3.5-flash")
                 .map(String::as_str),
             Some(DEFAULT_GEMINI_FLASH)
+        );
+    }
+
+    #[test]
+    fn v7_migration_removes_generated_claude_5_prefixes() {
+        let mut cfg = Config {
+            config_version: 6,
+            ..Default::default()
+        };
+        cfg.model_mappings
+            .prefix
+            .insert("claude-opus-5".into(), "claude-opus-5".into());
+        cfg.model_mappings
+            .prefix
+            .insert("claude-sonnet-5-".into(), "claude-sonnet-5".into());
+        cfg.model_mappings
+            .prefix
+            .insert("custom".into(), "claude-opus-5".into());
+        cfg.model_mappings
+            .exact
+            .insert("opus".into(), "claude-opus-5".into());
+
+        assert!(migrate_config(&mut cfg));
+        assert!(!cfg.model_mappings.prefix.contains_key("claude-opus-5"));
+        assert!(!cfg.model_mappings.prefix.contains_key("claude-sonnet-5-"));
+        assert_eq!(
+            cfg.model_mappings.prefix.get("custom").map(String::as_str),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            cfg.model_mappings.exact.get("opus").map(String::as_str),
+            Some(DEFAULT_OPUS)
+        );
+        assert_eq!(
+            cfg.model_mappings
+                .exact
+                .get("claude-opus-5-5")
+                .map(String::as_str),
+            Some(DEFAULT_OPUS)
         );
     }
 }

@@ -44,13 +44,51 @@ fn lookup(mappings: &ModelMappings, model: &str) -> Option<String> {
     }
     let mut best: Option<(&String, &String)> = None;
     for (prefix, target) in &mappings.prefix {
-        if model.starts_with(prefix.as_str())
+        if prefix_matches(prefix, model)
             && best.is_none_or(|(best_prefix, _)| prefix.len() > best_prefix.len())
         {
             best = Some((prefix, target));
         }
     }
     best.map(|(_, target)| target.clone())
+}
+
+/// Prefix mappings for a major Claude version must not capture a newer minor
+/// version. For example, `claude-opus-5` and `claude-opus-5-` may match the
+/// dated `claude-opus-5-20260101`, but not `claude-opus-5.5` or
+/// `claude-opus-5-5`.
+fn prefix_matches(prefix: &str, model: &str) -> bool {
+    let Some(suffix) = model.strip_prefix(prefix) else {
+        return false;
+    };
+    if suffix
+        .strip_prefix('.')
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+
+    let prefix_ends_version_dash = prefix.ends_with('-')
+        && prefix
+            .strip_suffix('-')
+            .and_then(|s| s.chars().last())
+            .is_some_and(|c| c.is_ascii_digit());
+    if prefix_ends_version_dash {
+        let numeric_segment = suffix.chars().take_while(|c| c.is_ascii_digit()).count();
+        if numeric_segment > 0 && numeric_segment <= 2 {
+            return false;
+        }
+    } else if let Some(after_dash) = suffix.strip_prefix('-') {
+        let numeric_segment = after_dash
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if numeric_segment > 0 && numeric_segment <= 2 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -173,5 +211,29 @@ mod tests {
         m.prefix
             .insert("claude-opus-4.8".to_string(), DEFAULT_HAIKU.to_string());
         assert_eq!(translate(&m, "claude-opus-4.8-20250101"), DEFAULT_OPUS);
+    }
+
+    #[test]
+    fn major_prefix_does_not_capture_newer_minor_versions() {
+        let m = default_model_mappings();
+        assert_eq!(translate(&m, "claude-opus-5-5"), DEFAULT_OPUS);
+        assert_eq!(translate(&m, "claude-opus-5-5[1m]"), DEFAULT_OPUS);
+        assert_eq!(translate(&m, "claude-sonnet-5-5"), DEFAULT_SONNET);
+        for id in [
+            "claude-opus-5.6",
+            "claude-opus-5-6",
+            "claude-sonnet-5.6",
+            "claude-sonnet-5-6",
+        ] {
+            assert_eq!(translate(&m, id), id, "{id}");
+        }
+        assert_eq!(translate(&m, "claude-opus-5-6[1m]"), "claude-opus-5-6");
+    }
+
+    #[test]
+    fn major_prefix_still_maps_dated_ids() {
+        let m = default_model_mappings();
+        assert_eq!(translate(&m, "claude-opus-5-20260101"), DEFAULT_OPUS);
+        assert_eq!(translate(&m, "claude-sonnet-5-20260101"), DEFAULT_SONNET);
     }
 }
