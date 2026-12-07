@@ -402,10 +402,10 @@ impl AppState {
         config::config_path().display().to_string()
     }
 
-    pub fn reload_config(&self) -> Config {
-        let cfg = config::load_config();
+    pub fn reload_config(&self) -> Result<Config, String> {
+        let cfg = config::load_config()?;
         *self.config.write().unwrap() = cfg.clone();
-        cfg
+        Ok(cfg)
     }
 
     /// Headers used when talking to the GitHub REST API (token exchange).

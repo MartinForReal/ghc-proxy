@@ -32,7 +32,7 @@ the value limit receive HTTP 400; exceeding the byte limit returns HTTP 413.
 | `POST /v1beta/models/{model}:streamGenerateContent` | Gemini streaming (SSE) |
 | `POST /v1beta/models/{model}:countTokens` | Gemini token counting |
 | `POST /v1/embeddings` | Embeddings (also `/embeddings`) |
-| `GET /v1/models` | List available models (also `/models`, `/api/models`) |
+| `GET /v1/models` | List available models and their `supported_apis` (also `/models`, `/api/models`) |
 | `GET /v1/models/{model}` | Retrieve a single model (also `/models/{model}`) |
 | `GET /v1/models/full/` | Raw upstream model catalog with capabilities |
 | `GET /usage` | Copilot plan and quota usage |
@@ -54,6 +54,11 @@ the value limit receive HTTP 400; exceeding the byte limit returns HTTP 413.
 
 All three Gemini POST actions also accept `/v1/models/{model}:…`. A GET to
 `/v1/models/{model}` still returns OpenAI model metadata.
+
+The model list exposes a stable `supported_apis` array with
+`chat_completions`, `responses`, and/or `anthropic_messages`, so clients can
+choose an endpoint without probing. Requests sent to an unsupported OpenAI API
+surface return the machine-detectable code `unsupported_api_for_model`.
 
 ## Responses over WebSocket
 
