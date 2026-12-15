@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-15
+
+### Added
+- Named GitHub Copilot account profiles (`profiles` and `default_profile` in
+  `config.yaml`, `--setup` multi-profile wizard, `--add-profile`, `--profile`,
+  and `auth --profile`) with isolated per-profile token storage, model catalogs,
+  and quota tracking.
+- Admin console profile switcher on `/` (`GET /api/profiles`,
+  `POST /api/config/profile`) plus live profile enrollment via GitHub Device
+  Flow (`POST /api/config/profiles/device/start`,
+  `GET /api/config/profiles/device/status`) with case-insensitive name and
+  token-file conflict protection, and manual Copilot token refresh
+  (`POST /api/config/profiles/refresh`).
+- Proxy-side sticky session pinning (transparent to unmodified Claude Code and
+  Codex clients via `session_id`, `previous_response_id`, `prompt_cache_key`,
+  and WebSocket lifetime) with a dashboard toggle to keep active sessions pinned
+  or apply switches immediately.
+- Proactive background Copilot token auto-refresh across all loaded profiles
+  plus standby profile priming at startup.
+- Per-request `profile` tracking, `?profile=` filtering on `/api/requests`, and
+  a clickable Profile column in the `/requests` debug view.
+
+### Changed
+- Refreshed Rust dependencies in `Cargo.lock`.
+
 ## [1.6.1] - 2026-12-07
 
 ### Added

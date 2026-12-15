@@ -6,13 +6,14 @@ use crate::auth;
 use crate::config::{self, Config, ModelMappings};
 use crate::store::RequestStore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
-/// Mutable token state guarded by a mutex.#[derive(Default)]
+/// Mutable token state guarded by a mutex.
+#[derive(Default)]
 pub struct TokenState {
     pub github_token: String,
     pub copilot_token: Option<String>,
@@ -20,27 +21,116 @@ pub struct TokenState {
     pub expires_at: u64,
 }
 
+/// Seed data for one account profile passed into [`AppState::new_with_profiles`].
+#[derive(Debug, Clone)]
+pub struct ProfileInput {
+    pub name: String,
+    pub account_type: config::AccountType,
+    pub github_token: String,
+    pub login: Option<String>,
+}
+
+/// Isolated runtime state for a single GitHub Copilot account profile.
+pub struct ProfileRuntime {
+    pub name: String,
+    pub account_type: config::AccountType,
+    pub login: StdRwLock<Option<String>>,
+    pub tokens: Mutex<TokenState>,
+    pub models: RwLock<Option<serde_json::Value>>,
+    pub models_loaded_at: Mutex<Option<Instant>>,
+    /// Per-profile session id (`vscode-sessionid` header).
+    pub session_id: String,
+    /// Latest per-SKU quota reported by the upstream, keyed by SKU name.
+    pub quotas: StdRwLock<BTreeMap<String, QuotaSnapshot>>,
+    /// When upstream token counting may be attempted again after a rate limit.
+    pub counting_paused_until: StdRwLock<Option<Instant>>,
+}
+
+impl ProfileRuntime {
+    fn new(input: ProfileInput) -> Self {
+        Self {
+            name: input.name,
+            account_type: input.account_type,
+            login: StdRwLock::new(input.login),
+            tokens: Mutex::new(TokenState {
+                github_token: input.github_token,
+                copilot_token: None,
+                expires_at: 0,
+            }),
+            models: RwLock::new(None),
+            models_loaded_at: Mutex::new(None),
+            session_id: format!("{}{}", uuid::Uuid::new_v4(), now_millis()),
+            quotas: StdRwLock::new(BTreeMap::new()),
+            counting_paused_until: StdRwLock::new(None),
+        }
+    }
+}
+
+/// Public summary of a configured profile, returned by `/api/profiles` and `/health`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProfileSummary {
+    pub name: String,
+    pub account_type: config::AccountType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    pub active: bool,
+    pub token_present: bool,
+    pub token_expires_in_seconds: u64,
+    pub models_loaded: usize,
+    pub quota: BTreeMap<String, QuotaSnapshot>,
+}
+
+/// Status of a dashboard-initiated GitHub Device Flow enrollment.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum DeviceFlowStatus {
+    Pending,
+    Completed { profile: ProfileSummary },
+    Failed { error: String },
+}
+
+/// Tracked metadata for one dashboard-initiated Device Flow.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeviceFlowState {
+    pub flow_id: String,
+    pub name: String,
+    pub account_type: config::AccountType,
+    pub reauth: bool,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+    #[serde(flatten)]
+    pub outcome: DeviceFlowStatus,
+}
+
+/// Maximum number of sticky session-to-profile pins retained in memory.
+const MAX_SESSION_PINS: usize = 4096;
+/// Age after which an idle session pin is eligible for eviction.
+const SESSION_PIN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Application-wide shared state.
 pub struct AppState {
     pub http: reqwest::Client,
     pub config: StdRwLock<Config>,
-    pub tokens: Mutex<TokenState>,
-    pub models: RwLock<Option<serde_json::Value>>,
-    pub models_loaded_at: Mutex<Option<Instant>>,
+    /// Loaded account profiles keyed by profile name. Always contains at least
+    /// one entry (legacy single-account mode uses `"default"`).
+    pub profiles: StdRwLock<BTreeMap<String, Arc<ProfileRuntime>>>,
+    /// Name of the currently active default profile.
+    pub active_profile: StdRwLock<String>,
+    /// Sticky conversation bindings (`key -> (profile_name, last_seen)`).
+    /// Keeps in-flight Claude Code / Codex sessions on the profile that
+    /// started them when the operator switches the default profile.
+    pub session_pins: StdRwLock<HashMap<String, (String, Instant)>>,
+    /// Active and recently finished dashboard Device Flow enrollments.
+    pub device_flows: StdRwLock<HashMap<String, DeviceFlowState>>,
     pub store: RequestStore,
     /// Timestamp of the last forwarded request, used for rate limiting.
     pub last_request: Mutex<Option<Instant>>,
     /// Stable 64-hex machine id (`vscode-machineid` header), persisted to disk.
     pub machine_id: String,
-    /// Per-process session id (`vscode-sessionid` header): a UUID followed by a
-    /// 13-digit millisecond timestamp, matching the real Copilot client format.
-    pub session_id: String,
     /// Instant the process started serving, used to report uptime on `/health`.
     pub started_at: Instant,
-    /// Latest per-SKU quota reported by the upstream, keyed by SKU name.
-    pub quotas: StdRwLock<BTreeMap<String, QuotaSnapshot>>,
-    /// When upstream token counting may be attempted again after a rate limit.
-    pub counting_paused_until: StdRwLock<Option<Instant>>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -218,20 +308,31 @@ fn with_read_timeout(builder: reqwest::ClientBuilder, seconds: u64) -> reqwest::
 }
 
 impl AppState {
+    /// Creates an [`AppState`] with a single `"default"` profile (legacy
+    /// single-account mode).
     pub fn new(config: Config, github_token: String) -> Self {
-        // No global request timeout: SSE responses are long-lived streams, and
-        // capping their total duration would cut off legitimate long answers.
-        // Instead the connect phase, idle pooled connections, and the gap
-        // *between* reads are bounded. The read timeout is what turns a
-        // half-open upstream into an error the streaming paths can report,
-        // rather than a request that hangs forever.
-        //
-        // The keepalives matter because Copilot withholds `input_json_delta`
-        // until a tool call's argument JSON is complete, so a healthy stream
-        // can go minutes without a byte. Nothing else travels the socket in
-        // that window, and an idle connection is what load balancers, NATs and
-        // corporate middleboxes reap -- which surfaces as a truncated body
-        // partway through the answer.
+        let account_type = config.effective_account_type();
+        let name = config
+            .default_profile
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let profile = ProfileInput {
+            name: name.clone(),
+            account_type,
+            github_token,
+            login: None,
+        };
+        Self::new_with_profiles(config, vec![profile], name)
+    }
+
+    /// Creates an [`AppState`] with one or more pre-authorized named profiles
+    /// and selects `active_profile` as the initial default.
+    pub fn new_with_profiles(
+        mut config: Config,
+        profile_inputs: Vec<ProfileInput>,
+        active_profile: String,
+    ) -> Self {
         let builder = reqwest::Client::builder()
             .https_only(true)
             // A credentialed request must not be replayed at a redirected origin.
@@ -245,32 +346,522 @@ impl AppState {
         let http = with_read_timeout(builder, config.upstream_read_timeout_seconds)
             .build()
             .expect("failed to build HTTP client");
+
+        let mut profiles = BTreeMap::new();
+        for input in profile_inputs {
+            let name = input.name.clone();
+            profiles.insert(name, Arc::new(ProfileRuntime::new(input)));
+        }
+        assert!(
+            !profiles.is_empty(),
+            "AppState requires at least one account profile"
+        );
+        let resolved_active = if profiles.contains_key(&active_profile) {
+            active_profile
+        } else {
+            profiles.keys().next().unwrap().clone()
+        };
+        if let Some(p) = profiles.get(&resolved_active) {
+            config.account_type = p.account_type;
+            if !config.profiles.is_empty() {
+                config.default_profile = Some(resolved_active.clone());
+            }
+        }
+
         AppState {
             http,
             config: StdRwLock::new(config),
-            tokens: Mutex::new(TokenState {
-                github_token,
-                copilot_token: None,
-                expires_at: 0,
-            }),
-            models: RwLock::new(None),
-            models_loaded_at: Mutex::new(None),
+            profiles: StdRwLock::new(profiles),
+            active_profile: StdRwLock::new(resolved_active),
+            session_pins: StdRwLock::new(HashMap::new()),
+            device_flows: StdRwLock::new(HashMap::new()),
             store: RequestStore::new(1000),
             last_request: Mutex::new(None),
             machine_id: auth::load_or_create_machine_id(),
-            session_id: format!("{}{}", uuid::Uuid::new_v4(), now_millis()),
             started_at: Instant::now(),
-            quotas: StdRwLock::new(BTreeMap::new()),
-            counting_paused_until: StdRwLock::new(None),
         }
     }
 
-    /// Records the per-SKU quota headers attached to an upstream response.
+    /// Resolves the profile for an incoming conversation using any sticky keys
+    /// extracted from the unmodified client request (such as Claude Code's
+    /// `session_id` or Codex's `previous_response_id` / `prompt_cache_key`).
     ///
-    /// Called for every Copilot response, so quota stays current without the
-    /// extra `/copilot_internal/user` round trip. Headers that do not parse are
-    /// ignored, leaving the previous value in place.
+    /// If any key is already pinned to a loaded profile, that profile is reused
+    /// and all supplied keys are associated with it. Otherwise the current
+    /// default profile is selected and pinned for these keys.
+    pub fn resolve_profile_for_keys(&self, keys: &[String]) -> Arc<ProfileRuntime> {
+        if keys.is_empty() {
+            return self.active_profile_runtime();
+        }
+        let now = Instant::now();
+        let existing_profile_name = {
+            let pins = self.session_pins.read().unwrap();
+            keys.iter()
+                .find_map(|k| pins.get(k).map(|(name, _)| name.clone()))
+        };
+        let resolved = existing_profile_name
+            .and_then(|name| self.profiles.read().unwrap().get(&name).cloned())
+            .unwrap_or_else(|| self.active_profile_runtime());
+
+        self.pin_keys_to_profile_at(keys, &resolved.name, now);
+        resolved
+    }
+
+    /// Associates one or more sticky keys (e.g. a newly minted `response.id`
+    /// from `/v1/responses`) with `profile_name`.
+    pub fn pin_keys_to_profile(&self, keys: &[String], profile_name: &str) {
+        if keys.is_empty() {
+            return;
+        }
+        self.pin_keys_to_profile_at(keys, profile_name, Instant::now());
+    }
+
+    fn pin_keys_to_profile_at(&self, keys: &[String], profile_name: &str, now: Instant) {
+        let mut pins = self.session_pins.write().unwrap();
+        if pins.len() >= MAX_SESSION_PINS {
+            pins.retain(|_, (_, seen)| now.duration_since(*seen) < SESSION_PIN_TTL);
+            if pins.len() >= MAX_SESSION_PINS {
+                // Evict oldest quarter to stay bounded.
+                let mut entries: Vec<(String, Instant)> =
+                    pins.iter().map(|(k, (_, t))| (k.clone(), *t)).collect();
+                entries.sort_by_key(|(_, t)| *t);
+                for (k, _) in entries.into_iter().take(MAX_SESSION_PINS / 4) {
+                    pins.remove(&k);
+                }
+            }
+        }
+        for key in keys {
+            pins.insert(key.clone(), (profile_name.to_string(), now));
+        }
+    }
+
+    /// Number of active sticky session/response pins currently held.
+    pub fn pinned_session_count(&self) -> usize {
+        self.session_pins.read().unwrap().len()
+    }
+
+    /// Clears all sticky session pins so subsequent turns use the active
+    /// default profile. Returns how many pins were cleared.
+    pub fn clear_session_pins(&self) -> usize {
+        let mut pins = self.session_pins.write().unwrap();
+        let count = pins.len();
+        pins.clear();
+        count
+    }
+
+    /// Returns the name of the currently active default profile.
+    pub fn active_profile_name(&self) -> String {
+        self.active_profile.read().unwrap().clone()
+    }
+
+    /// Returns a handle to the currently active default profile's runtime.
+    pub fn active_profile_runtime(&self) -> Arc<ProfileRuntime> {
+        let name = self.active_profile.read().unwrap().clone();
+        let profiles = self.profiles.read().unwrap();
+        profiles
+            .get(&name)
+            .cloned()
+            .or_else(|| profiles.values().next().cloned())
+            .expect("AppState always holds at least one profile")
+    }
+
+    /// Returns a snapshot of the active profile's cached model catalog.
+    pub async fn models_snapshot(&self) -> Option<serde_json::Value> {
+        self.active_profile_runtime().models.read().await.clone()
+    }
+
+    /// Summarizes all loaded profiles for the admin console and `/health`.
+    pub async fn profile_summaries(&self) -> Vec<ProfileSummary> {
+        let active_name = self.active_profile_name();
+        let runtimes: Vec<Arc<ProfileRuntime>> = {
+            self.profiles
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect()
+        };
+        let mut out = Vec::with_capacity(runtimes.len());
+        for rt in runtimes {
+            out.push(self.summarize_profile(&rt, rt.name == active_name).await);
+        }
+        out
+    }
+
+    async fn summarize_profile(&self, rt: &ProfileRuntime, active: bool) -> ProfileSummary {
+        let (token_present, token_expires_in_seconds) = {
+            let tokens = rt.tokens.lock().await;
+            let present = tokens.copilot_token.is_some();
+            let remaining = tokens.expires_at.saturating_sub(now_secs());
+            (present, if present { remaining } else { 0 })
+        };
+        let models_loaded = rt
+            .models
+            .read()
+            .await
+            .as_ref()
+            .and_then(|m| m.get("data"))
+            .and_then(|d| d.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let login = rt.login.read().unwrap().clone();
+        let quota = rt.quotas.read().map(|q| q.clone()).unwrap_or_default();
+        ProfileSummary {
+            name: rt.name.clone(),
+            account_type: rt.account_type,
+            login,
+            active,
+            token_present,
+            token_expires_in_seconds,
+            models_loaded,
+            quota,
+        }
+    }
+
+    /// Switches the active default profile at runtime without requiring
+    /// downstream clients to reconnect or reconfigure.
+    ///
+    /// Validates and ensures the target profile's Copilot token *before*
+    /// flipping the default, so a broken profile leaves the current active
+    /// profile untouched. When `clear_pins` is false, existing pinned sessions
+    /// remain on their original profile and only new sessions use `name`.
+    pub async fn switch_default_profile(
+        &self,
+        name: &str,
+        persist: bool,
+        clear_pins: bool,
+    ) -> Result<ProfileSummary, String> {
+        let target = {
+            let profiles = self.profiles.read().unwrap();
+            profiles.get(name).cloned()
+        }
+        .ok_or_else(|| format!("Unknown profile '{name}'"))?;
+
+        // Ensure the target profile has a valid Copilot token before making it
+        // the default so we never break live traffic on a bad credential.
+        self.ensure_copilot_token_for(&target).await?;
+
+        // Best-effort model catalog prime for the target profile if empty.
+        if target.models.read().await.is_none() {
+            if let Err(e) = self.load_models_for(&target).await {
+                tracing::warn!("Could not load models for profile '{name}': {e}");
+            }
+        }
+
+        // Flip active profile atomically.
+        *self.active_profile.write().unwrap() = target.name.clone();
+        if clear_pins {
+            let cleared = self.clear_session_pins();
+            if cleared > 0 {
+                tracing::info!("Cleared {cleared} sticky session pin(s) on profile switch");
+            }
+        }
+        let cfg_to_persist = {
+            let mut cfg = self.config.write().unwrap();
+            cfg.account_type = target.account_type;
+            if !cfg.profiles.is_empty() {
+                cfg.default_profile = Some(target.name.clone());
+            }
+            if persist && !cfg.profiles.is_empty() {
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(cfg) = cfg_to_persist {
+            if let Err(e) = config::write_config(&cfg) {
+                tracing::warn!("Switched profile to '{name}', but failed to persist config: {e}");
+            }
+        }
+
+        tracing::info!(
+            "✓ Switched default profile to '{}' ({})",
+            target.name,
+            target.account_type
+        );
+        Ok(self.summarize_profile(&target, true).await)
+    }
+
+    /// Returns the names of loaded profiles whose Copilot token is missing or
+    /// within `lead_secs` seconds of expiry.
+    pub async fn profiles_needing_token_refresh(&self, lead_secs: u64) -> Vec<Arc<ProfileRuntime>> {
+        let runtimes: Vec<Arc<ProfileRuntime>> = self
+            .profiles
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let now = now_secs();
+        let mut due = Vec::new();
+        for rt in runtimes {
+            let needs = {
+                let tokens = rt.tokens.lock().await;
+                tokens.copilot_token.is_none() || now >= tokens.expires_at.saturating_sub(lead_secs)
+            };
+            if needs {
+                due.push(rt);
+            }
+        }
+        due
+    }
+
+    /// Proactively refreshes Copilot tokens for every loaded profile whose
+    /// token is missing or within `lead_secs` seconds of expiry.
+    ///
+    /// Called periodically from a background task so both the active default
+    /// profile and any standby/pinned profiles stay warm without stalling live
+    /// client requests.
+    pub async fn refresh_expiring_tokens(&self, lead_secs: u64) {
+        let due = self.profiles_needing_token_refresh(lead_secs).await;
+        for rt in due {
+            if let Err(e) = self.refresh_copilot_token_for(&rt).await {
+                tracing::warn!(
+                    "Background Copilot token refresh failed for profile '{}': {e}",
+                    rt.name
+                );
+            }
+        }
+    }
+
+    /// Best-effort priming of Copilot tokens and model catalogs for all
+    /// non-active profiles at startup (the active profile is primed separately
+    /// as a hard startup requirement).
+    pub async fn prime_standby_profiles(&self) {
+        let active = self.active_profile_name();
+        let runtimes: Vec<Arc<ProfileRuntime>> = self
+            .profiles
+            .read()
+            .unwrap()
+            .values()
+            .filter(|rt| rt.name != active)
+            .cloned()
+            .collect();
+        for rt in runtimes {
+            if let Err(e) = self.refresh_copilot_token_for(&rt).await {
+                tracing::warn!(
+                    "Could not prime Copilot token for standby profile '{}': {e}",
+                    rt.name
+                );
+                continue;
+            }
+            if let Err(e) = self.load_models_for(&rt).await {
+                tracing::warn!(
+                    "Could not load models for standby profile '{}': {e}",
+                    rt.name
+                );
+            }
+        }
+    }
+
+    /// Forces an immediate Copilot token refresh (and best-effort model catalog
+    /// refresh) for the named profile, or the active default when `name` is
+    /// `None`.
+    pub async fn refresh_profile_token(
+        &self,
+        name: Option<&str>,
+    ) -> Result<ProfileSummary, String> {
+        let rt = match name {
+            Some(n) => self
+                .profiles
+                .read()
+                .unwrap()
+                .get(n)
+                .cloned()
+                .ok_or_else(|| format!("Unknown profile '{n}'"))?,
+            None => self.active_profile_runtime(),
+        };
+        self.refresh_copilot_token_for(&rt).await?;
+        if let Err(e) = self.load_models_for(&rt).await {
+            tracing::warn!("Could not refresh models for profile '{}': {e}", rt.name);
+        }
+        let is_active = rt.name == self.active_profile_name();
+        Ok(self.summarize_profile(&rt, is_active).await)
+    }
+
+    /// Validates a profile enrollment or re-auth request and returns the
+    /// non-conflicting token file path to write on completion.
+    pub fn validate_profile_token_target(
+        &self,
+        name: &str,
+        reauth: bool,
+    ) -> Result<std::path::PathBuf, String> {
+        if !config::is_valid_profile_name(name) {
+            return Err(
+                "Invalid profile name: use 1-64 ASCII letters, digits, '-' or '_'".to_string(),
+            );
+        }
+
+        // Prevent concurrent Device Flows targeting the same profile name
+        // (case-insensitively so Windows/macOS directories cannot collide).
+        {
+            let flows = self.device_flows.read().unwrap();
+            if flows.values().any(|f| {
+                matches!(f.outcome, DeviceFlowStatus::Pending)
+                    && f.name.eq_ignore_ascii_case(name)
+            }) {
+                return Err(format!(
+                    "A login flow is already in progress for profile '{name}'"
+                ));
+            }
+        }
+
+        let cfg = self.config_snapshot();
+        if reauth {
+            let exists = self.profiles.read().unwrap().contains_key(name);
+            if !exists {
+                return Err(format!("Unknown profile '{name}'"));
+            }
+            let path = if cfg.profiles.is_empty() && name == "default" {
+                auth::token_file_path()
+            } else {
+                let custom = cfg
+                    .profiles
+                    .get(name)
+                    .and_then(|p| p.token_file.as_deref());
+                auth::profile_token_file_path(name, custom)
+            };
+            return Ok(path);
+        }
+
+        // Adding a new profile: reject case-insensitive name collisions with
+        // any loaded or configured profile.
+        if self
+            .profiles
+            .read()
+            .unwrap()
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(name))
+            || cfg.profiles.keys().any(|k| k.eq_ignore_ascii_case(name))
+        {
+            return Err(format!(
+                "Profile '{name}' already exists (names are matched case-insensitively to prevent token file conflicts)"
+            ));
+        }
+
+        let target = auth::profile_token_file_path(name, None);
+        if target.exists() {
+            return Err(format!(
+                "Token file already exists at {} — choose a different profile name or remove the stale file first",
+                target.display()
+            ));
+        }
+        // Also ensure no existing profile's custom `token_file` points to the
+        // same path.
+        let target_norm = target.to_string_lossy().to_ascii_lowercase();
+        for (existing_name, p) in &cfg.profiles {
+            let existing_path = auth::profile_token_file_path(existing_name, p.token_file.as_deref());
+            if existing_path.to_string_lossy().to_ascii_lowercase() == target_norm {
+                return Err(format!(
+                    "Token file path conflicts with existing profile '{existing_name}'"
+                ));
+            }
+        }
+        Ok(target)
+    }
+
+    /// Registers a newly authorized profile (or updates an existing profile's
+    /// GitHub token on re-auth), persists its token file and `config.yaml`,
+    /// and immediately refreshes its Copilot token and model catalog.
+    pub async fn complete_profile_enrollment(
+        &self,
+        name: String,
+        account_type: config::AccountType,
+        github_token: String,
+        login: Option<String>,
+        token_path: &std::path::Path,
+        reauth: bool,
+        persist_config: bool,
+    ) -> Result<ProfileSummary, String> {
+        auth::save_token_to_path(token_path, &github_token);
+
+        let rt = if reauth {
+            let existing = self
+                .profiles
+                .read()
+                .unwrap()
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| format!("Unknown profile '{name}'"))?;
+            {
+                let mut tokens = existing.tokens.lock().await;
+                tokens.github_token = github_token;
+                tokens.copilot_token = None;
+                tokens.expires_at = 0;
+            }
+            if login.is_some() {
+                *existing.login.write().unwrap() = login;
+            }
+            existing
+        } else {
+            let new_rt = Arc::new(ProfileRuntime::new(ProfileInput {
+                name: name.clone(),
+                account_type,
+                github_token,
+                login,
+            }));
+            self.profiles
+                .write()
+                .unwrap()
+                .insert(name.clone(), new_rt.clone());
+            new_rt
+        };
+
+        // Prime Copilot token & model catalog immediately so the profile is
+        // ready to serve traffic as soon as the operator switches to it.
+        if let Err(e) = self.refresh_copilot_token_for(&rt).await {
+            tracing::warn!("Enrolled profile '{}', but Copilot token refresh failed: {e}", rt.name);
+        } else if let Err(e) = self.load_models_for(&rt).await {
+            tracing::warn!("Enrolled profile '{}', but model load failed: {e}", rt.name);
+        }
+
+        if persist_config && !reauth {
+            let cfg_to_write = {
+                let mut cfg = self.config.write().unwrap();
+                // If upgrading from legacy single-account mode, preserve the
+                // existing active profile pointing to the legacy github_token.txt
+                // so its token file stays completely separate from the new one.
+                if cfg.profiles.is_empty() {
+                    let active_rt = self.active_profile_runtime();
+                    let legacy_path = auth::token_file_path().display().to_string();
+                    cfg.profiles.insert(
+                        active_rt.name.clone(),
+                        config::ProfileConfig {
+                            account_type: active_rt.account_type,
+                            token_file: Some(legacy_path),
+                        },
+                    );
+                    cfg.default_profile = Some(active_rt.name.clone());
+                }
+                cfg.profiles.insert(
+                    name.clone(),
+                    config::ProfileConfig {
+                        account_type,
+                        token_file: None,
+                    },
+                );
+                cfg.clone()
+            };
+            if let Err(e) = config::write_config(&cfg_to_write) {
+                tracing::warn!("Enrolled profile '{name}', but failed to persist config.yaml: {e}");
+            }
+        }
+
+        let is_active = rt.name == self.active_profile_name();
+        Ok(self.summarize_profile(&rt, is_active).await)
+    }
+
+    /// Records the per-SKU quota headers attached to an upstream response for
+    /// the active default profile.
     pub fn record_quota_headers(&self, headers: &HeaderMap) {
+        let rt = self.active_profile_runtime();
+        self.record_quota_headers_for(&rt, headers);
+    }
+
+    /// Records the per-SKU quota headers attached to an upstream response for
+    /// a specific profile runtime.
+    pub fn record_quota_headers_for(&self, rt: &ProfileRuntime, headers: &HeaderMap) {
         let mut parsed: Vec<(String, QuotaSnapshot)> = Vec::new();
         for (name, value) in headers {
             let Some(sku) = name.as_str().strip_prefix(QUOTA_HEADER_PREFIX) else {
@@ -284,16 +875,17 @@ impl AppState {
         if parsed.is_empty() {
             return;
         }
-        if let Ok(mut quotas) = self.quotas.write() {
+        if let Ok(mut quotas) = rt.quotas.write() {
             for (sku, snapshot) in parsed {
                 quotas.insert(sku, snapshot);
             }
-        }
+        };
     }
 
-    /// The most recent per-SKU quota reported by the upstream.
+    /// The most recent per-SKU quota reported by the upstream for the active profile.
     pub fn quota_snapshot(&self) -> BTreeMap<String, QuotaSnapshot> {
-        self.quotas.read().map(|q| q.clone()).unwrap_or_default()
+        let rt = self.active_profile_runtime();
+        rt.quotas.read().map(|q| q.clone()).unwrap_or_default()
     }
 
     /// Seconds this process has been running.
@@ -301,18 +893,20 @@ impl AppState {
         self.started_at.elapsed().as_secs()
     }
 
-    /// Copilot token status as `(present, seconds_until_expiry)`. The remaining
-    /// lifetime is zero when the token is missing or already expired.
+    /// Copilot token status as `(present, seconds_until_expiry)` for the active profile.
+    /// The remaining lifetime is zero when the token is missing or already expired.
     pub async fn copilot_token_status(&self) -> (bool, u64) {
-        let tokens = self.tokens.lock().await;
+        let rt = self.active_profile_runtime();
+        let tokens = rt.tokens.lock().await;
         let present = tokens.copilot_token.is_some();
         let remaining = tokens.expires_at.saturating_sub(now_secs());
         (present, if present { remaining } else { 0 })
     }
 
-    /// Number of models currently held in the catalog cache.
+    /// Number of models currently held in the active profile's catalog cache.
     pub async fn model_count(&self) -> usize {
-        self.models
+        self.active_profile_runtime()
+            .models
             .read()
             .await
             .as_ref()
@@ -322,9 +916,10 @@ impl AppState {
             .unwrap_or(0)
     }
 
-    /// Looks up a single entry from the cached model catalog by id.
+    /// Looks up a single entry from the active profile's cached model catalog by id.
     pub async fn find_model(&self, id: &str) -> Option<serde_json::Value> {
-        self.models
+        self.active_profile_runtime()
+            .models
             .read()
             .await
             .as_ref()
@@ -364,7 +959,9 @@ impl AppState {
     /// upstream starts refusing there is nothing to gain from asking again on
     /// each one: the local estimate is the answer either way.
     pub fn upstream_counting_paused(&self) -> bool {
-        match *self.counting_paused_until.read().unwrap() {
+        let rt = self.active_profile_runtime();
+        let until = *rt.counting_paused_until.read().unwrap();
+        match until {
             Some(until) => Instant::now() < until,
             None => false,
         }
@@ -372,7 +969,8 @@ impl AppState {
 
     /// Stops attempting upstream token counting for [`COUNTING_COOLDOWN`].
     pub fn pause_upstream_counting(&self) {
-        *self.counting_paused_until.write().unwrap() = Some(Instant::now() + COUNTING_COOLDOWN);
+        let rt = self.active_profile_runtime();
+        *rt.counting_paused_until.write().unwrap() = Some(Instant::now() + COUNTING_COOLDOWN);
     }
 
     pub fn model_mappings(&self) -> ModelMappings {
@@ -391,11 +989,27 @@ impl AppState {
     }
 
     pub fn copilot_base_url(&self) -> &'static str {
-        self.config.read().unwrap().copilot_base_url()
+        self.copilot_base_url_for(&self.active_profile_runtime())
+    }
+
+    pub fn copilot_base_url_for(&self, rt: &ProfileRuntime) -> &'static str {
+        match rt.account_type {
+            config::AccountType::Individual => "https://api.githubcopilot.com",
+            config::AccountType::Business => "https://api.business.githubcopilot.com",
+            config::AccountType::Enterprise => "https://api.enterprise.githubcopilot.com",
+        }
     }
 
     pub(crate) fn copilot_url(&self, endpoint: CopilotEndpoint) -> CopilotUrl {
-        CopilotUrl::new(self.config.read().unwrap().account_type, endpoint)
+        self.copilot_url_for(&self.active_profile_runtime(), endpoint)
+    }
+
+    pub(crate) fn copilot_url_for(
+        &self,
+        rt: &ProfileRuntime,
+        endpoint: CopilotEndpoint,
+    ) -> CopilotUrl {
+        CopilotUrl::new(rt.account_type, endpoint)
     }
 
     pub fn config_path(&self) -> String {
@@ -434,14 +1048,19 @@ impl AppState {
         h
     }
 
-    /// Headers used when talking to the upstream Copilot API.
+    /// Headers used when talking to the upstream Copilot API for the active profile.
     ///
     /// `vision` adds the `Copilot-Vision-Request` header. A fresh
     /// `X-Request-Id` is generated for every call.
     pub async fn copilot_headers(&self, vision: bool) -> HeaderMap {
+        let rt = self.active_profile_runtime();
+        self.copilot_headers_for(&rt, vision).await
+    }
+
+    pub async fn copilot_headers_for(&self, rt: &ProfileRuntime, vision: bool) -> HeaderMap {
         let cfg = self.config_snapshot();
         let copilot_token = {
-            let tokens = self.tokens.lock().await;
+            let tokens = rt.tokens.lock().await;
             tokens.copilot_token.clone().unwrap_or_default()
         };
         let mut h = HeaderMap::new();
@@ -474,7 +1093,7 @@ impl AppState {
             HeaderValue::from_static("github-copilot"),
         );
         insert(&mut h, "vscode-machineid", &self.machine_id);
-        insert(&mut h, "vscode-sessionid", &self.session_id);
+        insert(&mut h, "vscode-sessionid", &rt.session_id);
         insert(&mut h, "X-GitHub-Api-Version", &cfg.api_version);
         // The latest Copilot client mirrors the request intent in the
         // `X-Interaction-Type` header for non-subagent/background requests.
@@ -510,53 +1129,74 @@ impl AppState {
     /// and `endpoints.api` is the only host involved. Discovered by probing;
     /// GitHub publishes no documentation for the inference API.
     pub async fn ws_responses_upstream(&self) -> (String, HeaderMap) {
+        let rt = self.active_profile_runtime();
+        self.ws_responses_upstream_for(&rt).await
+    }
+
+    pub async fn ws_responses_upstream_for(&self, rt: &ProfileRuntime) -> (String, HeaderMap) {
         let host = self
-            .copilot_base_url()
+            .copilot_base_url_for(rt)
             .strip_prefix("https://")
             .expect("Copilot endpoints are fixed HTTPS origins");
         (
             format!("wss://{host}/responses"),
-            self.copilot_headers(false).await,
+            self.copilot_headers_for(rt, false).await,
         )
     }
 
-    /// Refreshes the Copilot token if it is missing or within 60 seconds of
-    /// expiry.
+    /// Refreshes the active profile's Copilot token if it is missing or within
+    /// 60 seconds of expiry.
     pub async fn ensure_copilot_token(&self) -> Result<(), String> {
+        let rt = self.active_profile_runtime();
+        self.ensure_copilot_token_for(&rt).await
+    }
+
+    pub async fn ensure_copilot_token_for(&self, rt: &ProfileRuntime) -> Result<(), String> {
         {
-            let tokens = self.tokens.lock().await;
+            let tokens = rt.tokens.lock().await;
             if tokens.copilot_token.is_some() && now_secs() < tokens.expires_at.saturating_sub(60) {
                 return Ok(());
             }
         }
-        self.refresh_copilot_token().await
+        self.refresh_copilot_token_for(rt).await
     }
 
-    /// Forces a Copilot token refresh.
+    /// Forces a Copilot token refresh for the active profile.
     pub async fn refresh_copilot_token(&self) -> Result<(), String> {
+        let rt = self.active_profile_runtime();
+        self.refresh_copilot_token_for(&rt).await
+    }
+
+    async fn refresh_copilot_token_for(&self, rt: &ProfileRuntime) -> Result<(), String> {
         let github_token = {
-            let tokens = self.tokens.lock().await;
+            let tokens = rt.tokens.lock().await;
             tokens.github_token.clone()
         };
-        tracing::info!("Refreshing Copilot token...");
+        tracing::info!("Refreshing Copilot token for profile '{}'...", rt.name);
         let headers = self.github_headers(&github_token);
         let (token, expires_at) = auth::fetch_copilot_token(&self.http, headers).await?;
         if self.config_snapshot().show_token {
-            tracing::info!("GitHub token: {github_token}");
-            tracing::info!("Copilot token: {token}");
+            tracing::info!("GitHub token ({}): {github_token}", rt.name);
+            tracing::info!("Copilot token ({}): {token}", rt.name);
         }
-        let mut tokens = self.tokens.lock().await;
+        let mut tokens = rt.tokens.lock().await;
         tokens.copilot_token = Some(token);
         tokens.expires_at = expires_at;
-        tracing::info!("Copilot token refreshed successfully");
+        tracing::info!("Copilot token refreshed successfully for profile '{}'", rt.name);
         Ok(())
     }
 
-    /// Fetches the list of available models from upstream and caches it.
+    /// Fetches the list of available models from upstream for the active
+    /// profile and caches it.
     pub async fn load_models(&self) -> Result<(), String> {
-        self.ensure_copilot_token().await?;
-        let url = self.copilot_url(CopilotEndpoint::Models);
-        let headers = self.copilot_headers(false).await;
+        let rt = self.active_profile_runtime();
+        self.load_models_for(&rt).await
+    }
+
+    async fn load_models_for(&self, rt: &ProfileRuntime) -> Result<(), String> {
+        self.ensure_copilot_token_for(rt).await?;
+        let url = CopilotUrl::new(rt.account_type, CopilotEndpoint::Models);
+        let headers = self.copilot_headers_for(rt, false).await;
         let resp = self
             .http
             .get(url.0)
@@ -574,18 +1214,19 @@ impl AppState {
             .map(|a| a.len())
             .unwrap_or(0);
 
-        *self.models.write().await = Some(json);
-        *self.models_loaded_at.lock().await = Some(Instant::now());
-        tracing::info!("Loaded {count} models");
+        *rt.models.write().await = Some(json);
+        *rt.models_loaded_at.lock().await = Some(Instant::now());
+        tracing::info!("Loaded {count} models for profile '{}'", rt.name);
         Ok(())
     }
 
     pub async fn ensure_models_fresh(&self, max_age: Duration) -> Result<(), String> {
+        let rt = self.active_profile_runtime();
         let needs_refresh = {
-            if self.models.read().await.is_none() {
+            if rt.models.read().await.is_none() {
                 true
             } else {
-                let loaded_at = self.models_loaded_at.lock().await;
+                let loaded_at = rt.models_loaded_at.lock().await;
                 match *loaded_at {
                     Some(t) => t.elapsed() >= max_age,
                     None => true,
@@ -593,7 +1234,7 @@ impl AppState {
             }
         };
         if needs_refresh {
-            self.load_models().await?;
+            self.load_models_for(&rt).await?;
         }
         Ok(())
     }
@@ -601,7 +1242,17 @@ impl AppState {
     /// Returns true if the named model advertises support for a given
     /// upstream endpoint (e.g. `/v1/messages` or `/responses`).
     pub async fn model_supports_endpoint(&self, model: &str, endpoint: &str) -> bool {
-        let models = self.models.read().await;
+        let rt = self.active_profile_runtime();
+        self.model_supports_endpoint_for(&rt, model, endpoint).await
+    }
+
+    pub async fn model_supports_endpoint_for(
+        &self,
+        rt: &ProfileRuntime,
+        model: &str,
+        endpoint: &str,
+    ) -> bool {
+        let models = rt.models.read().await;
         let Some(models) = models.as_ref() else {
             return false;
         };
@@ -622,16 +1273,31 @@ impl AppState {
 
     /// Whether the model should use the direct Anthropic upstream path.
     pub async fn use_direct_anthropic(&self, model: &str) -> bool {
+        let rt = self.active_profile_runtime();
+        self.use_direct_anthropic_for(&rt, model).await
+    }
+
+    pub async fn use_direct_anthropic_for(&self, rt: &ProfileRuntime, model: &str) -> bool {
         if self.config_snapshot().redirect_anthropic {
             return false;
         }
-        self.model_supports_endpoint(model, "/v1/messages").await
+        self.model_supports_endpoint_for(rt, model, "/v1/messages")
+            .await
     }
 
     /// Copilot premium-request cost for a model, from the catalog's
     /// `billing.multiplier`. `None` when the catalog does not price the model.
     pub async fn model_premium_multiplier(&self, model: &str) -> Option<f64> {
-        self.models
+        let rt = self.active_profile_runtime();
+        self.model_premium_multiplier_for(&rt, model).await
+    }
+
+    pub async fn model_premium_multiplier_for(
+        &self,
+        rt: &ProfileRuntime,
+        model: &str,
+    ) -> Option<f64> {
+        rt.models
             .read()
             .await
             .as_ref()
@@ -642,7 +1308,8 @@ impl AppState {
     /// (`capabilities.limits.max_output_tokens`). Used to fill in a missing
     /// `max_tokens`, which some Copilot models reject the request without.
     pub async fn model_max_output_tokens(&self, model: &str) -> Option<u64> {
-        self.models
+        self.active_profile_runtime()
+            .models
             .read()
             .await
             .as_ref()
@@ -662,7 +1329,8 @@ impl AppState {
     /// (`capabilities.tokenizer`), used to pick a tiktoken encoder for local
     /// token estimation. Falls back to `cl100k_base` when unknown.
     pub async fn model_tokenizer(&self, model: &str) -> String {
-        let models = self.models.read().await;
+        let rt = self.active_profile_runtime();
+        let models = rt.models.read().await;
         models
             .as_ref()
             .and_then(|m| m.get("data"))
@@ -683,7 +1351,12 @@ impl AppState {
     /// the Anthropic-native endpoint. Reads `max_context_window_tokens` from the
     /// cached model catalog; returns false when the catalog is unavailable.
     pub async fn model_supports_1m(&self, model: &str) -> bool {
-        let models = self.models.read().await;
+        let rt = self.active_profile_runtime();
+        self.model_supports_1m_for(&rt, model).await
+    }
+
+    pub async fn model_supports_1m_for(&self, rt: &ProfileRuntime, model: &str) -> bool {
+        let models = rt.models.read().await;
         let Some(models) = models.as_ref() else {
             return false;
         };
@@ -704,11 +1377,12 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Fetches the Copilot quota/usage summary for the authenticated GitHub
-    /// account via `GET /copilot_internal/user`.
+    /// Fetches the Copilot quota/usage summary for the active profile's
+    /// GitHub account via `GET /copilot_internal/user`.
     pub async fn fetch_usage(&self) -> Result<serde_json::Value, String> {
+        let rt = self.active_profile_runtime();
         let github_token = {
-            let tokens = self.tokens.lock().await;
+            let tokens = rt.tokens.lock().await;
             tokens.github_token.clone()
         };
         let url = format!("{}/copilot_internal/user", crate::config::GITHUB_API);
@@ -725,9 +1399,14 @@ impl AppState {
             let body = resp.text().await.unwrap_or_default();
             return Err(format!("Failed to fetch usage: {status} {body}"));
         }
-        resp.json()
+        let v: serde_json::Value = resp
+            .json()
             .await
-            .map_err(|e| format!("Failed to parse usage: {e}"))
+            .map_err(|e| format!("Failed to parse usage: {e}"))?;
+        if let Some(login) = v.get("login").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) {
+            *rt.login.write().unwrap() = Some(login.to_string());
+        }
+        Ok(v)
     }
 
     /// Applies manual approval and rate limiting before a request is forwarded.
@@ -934,8 +1613,11 @@ mod tests {
         assert!(state.upstream_counting_paused());
 
         // An elapsed deadline lifts the pause without anyone clearing it.
-        *state.counting_paused_until.write().unwrap() =
-            Some(Instant::now() - Duration::from_secs(1));
+        *state
+            .active_profile_runtime()
+            .counting_paused_until
+            .write()
+            .unwrap() = Some(Instant::now() - Duration::from_secs(1));
         assert!(!state.upstream_counting_paused());
     }
 
@@ -1151,5 +1833,219 @@ mod tests {
             premium_multiplier_from_catalog(&json!({"data": "not-an-array"}), "x"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn profiles_isolate_state_and_switch_default_transparently() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "personal".into(),
+            config::ProfileConfig {
+                account_type: config::AccountType::Individual,
+                token_file: None,
+            },
+        );
+        cfg.profiles.insert(
+            "work".into(),
+            config::ProfileConfig {
+                account_type: config::AccountType::Enterprise,
+                token_file: None,
+            },
+        );
+        cfg.default_profile = Some("personal".into());
+
+        let state = AppState::new_with_profiles(
+            cfg,
+            vec![
+                ProfileInput {
+                    name: "personal".into(),
+                    account_type: config::AccountType::Individual,
+                    github_token: "gho_personal".into(),
+                    login: Some("alice".into()),
+                },
+                ProfileInput {
+                    name: "work".into(),
+                    account_type: config::AccountType::Enterprise,
+                    github_token: "gho_work".into(),
+                    login: Some("alice-corp".into()),
+                },
+            ],
+            "personal".into(),
+        );
+
+        // Pre-seed valid Copilot tokens and models for both profiles so switch
+        // does not hit the live network.
+        for (name, tok, model_id) in [
+            ("personal", "cop_personal", "model-personal"),
+            ("work", "cop_work", "model-work"),
+        ] {
+            let rt = state.profiles.read().unwrap().get(name).unwrap().clone();
+            {
+                let mut t = rt.tokens.lock().await;
+                t.copilot_token = Some(tok.into());
+                t.expires_at = u64::MAX;
+            }
+            *rt.models.write().await = Some(json!({"data": [{"id": model_id}]}));
+        }
+
+        // Record quota on personal only.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-quota-snapshot-chat",
+            HeaderValue::from_static("ent=-1&rem=42.0"),
+        );
+        state.record_quota_headers(&h);
+
+        assert_eq!(state.active_profile_name(), "personal");
+        assert_eq!(state.copilot_base_url(), "https://api.githubcopilot.com");
+        assert_eq!(
+            state.copilot_headers(false).await.get("Authorization").unwrap(),
+            "Bearer cop_personal"
+        );
+        assert_eq!(state.quota_snapshot()["chat"].percent_remaining, 42.0);
+        assert!(state.find_model("model-personal").await.is_some());
+        assert!(state.find_model("model-work").await.is_none());
+
+        // Switching to an unknown profile fails and keeps personal active.
+        assert!(state.switch_default_profile("nope", false, false).await.is_err());
+        assert_eq!(state.active_profile_name(), "personal");
+
+        // Pin an active conversation to personal before switching.
+        let pinned_key = vec!["session:conv-1".to_string()];
+        assert_eq!(state.resolve_profile_for_keys(&pinned_key).name, "personal");
+
+        // Switching to work (clear_pins = false) updates default for new sessions
+        // while keeping conv-1 pinned to personal.
+        let summary = state.switch_default_profile("work", false, false).await.unwrap();
+        assert_eq!(summary.name, "work");
+        assert!(summary.active);
+        assert_eq!(summary.login.as_deref(), Some("alice-corp"));
+        assert_eq!(state.active_profile_name(), "work");
+        assert_eq!(state.resolve_profile_for_keys(&pinned_key).name, "personal");
+        assert_eq!(
+            state
+                .resolve_profile_for_keys(&["session:conv-2".to_string()])
+                .name,
+            "work"
+        );
+
+        // Switching with clear_pins = true moves existing sessions on next turn.
+        let _ = state.switch_default_profile("work", false, true).await.unwrap();
+        assert_eq!(state.pinned_session_count(), 0);
+        assert_eq!(state.resolve_profile_for_keys(&pinned_key).name, "work");
+        assert_eq!(
+            state.copilot_base_url(),
+            "https://api.enterprise.githubcopilot.com"
+        );
+        assert_eq!(
+            state.copilot_headers(false).await.get("Authorization").unwrap(),
+            "Bearer cop_work"
+        );
+        assert_eq!(state.quota_snapshot().len(), 0);
+        assert!(state.find_model("model-work").await.is_some());
+    }
+
+    #[test]
+    fn profile_token_target_prevents_case_and_file_conflicts() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "work".into(),
+            config::ProfileConfig {
+                account_type: config::AccountType::Enterprise,
+                token_file: None,
+            },
+        );
+        let state = AppState::new_with_profiles(
+            cfg,
+            vec![ProfileInput {
+                name: "work".into(),
+                account_type: config::AccountType::Enterprise,
+                github_token: "gho_w".into(),
+                login: None,
+            }],
+            "work".into(),
+        );
+
+        // Case-insensitive collision with existing profile is rejected.
+        let err = state
+            .validate_profile_token_target("WORK", false)
+            .unwrap_err();
+        assert!(err.contains("already exists"), "got: {err}");
+
+        // Invalid name is rejected.
+        assert!(state
+            .validate_profile_token_target("../bad", false)
+            .is_err());
+
+        // Re-auth requires an existing profile and resolves its own path.
+        assert!(state
+            .validate_profile_token_target("missing", true)
+            .is_err());
+        let reauth_path = state.validate_profile_token_target("work", true).unwrap();
+        assert!(reauth_path.ends_with("github_token.txt"));
+
+        // Distinct non-existing profile gets its own isolated directory.
+        let fresh = format!("fresh-{}", uuid::Uuid::new_v4().simple());
+        let fresh_path = state
+            .validate_profile_token_target(&fresh, false)
+            .unwrap();
+        assert!(fresh_path.to_string_lossy().contains(&fresh));
+        assert_ne!(fresh_path, reauth_path);
+    }
+
+    #[tokio::test]
+    async fn profiles_needing_token_refresh_selects_missing_and_soon_expiring() {
+        let state = AppState::new_with_profiles(
+            Config::default(),
+            vec![
+                ProfileInput {
+                    name: "fresh".into(),
+                    account_type: config::AccountType::Individual,
+                    github_token: "gho_1".into(),
+                    login: None,
+                },
+                ProfileInput {
+                    name: "expiring".into(),
+                    account_type: config::AccountType::Business,
+                    github_token: "gho_2".into(),
+                    login: None,
+                },
+                ProfileInput {
+                    name: "missing".into(),
+                    account_type: config::AccountType::Enterprise,
+                    github_token: "gho_3".into(),
+                    login: None,
+                },
+            ],
+            "fresh".into(),
+        );
+
+        let now = now_secs();
+        {
+            let rt = state.profiles.read().unwrap().get("fresh").unwrap().clone();
+            let mut t = rt.tokens.lock().await;
+            t.copilot_token = Some("ok".into());
+            t.expires_at = now + 900;
+        }
+        {
+            let rt = state
+                .profiles
+                .read()
+                .unwrap()
+                .get("expiring")
+                .unwrap()
+                .clone();
+            let mut t = rt.tokens.lock().await;
+            t.copilot_token = Some("soon".into());
+            t.expires_at = now + 60;
+        }
+
+        let due: Vec<String> = state
+            .profiles_needing_token_refresh(180)
+            .await
+            .into_iter()
+            .map(|rt| rt.name.clone())
+            .collect();
+        assert_eq!(due, vec!["expiring", "missing"]);
     }
 }

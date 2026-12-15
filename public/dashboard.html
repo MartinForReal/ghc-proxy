@@ -212,6 +212,182 @@
     // Guarded against a refresh landing mid-request, which would otherwise
     // snap the switch back to a state the server is about to leave.
     let debugPending = false;
+    let profilePending = false;
+    let profileNotice = '';
+    let profileNoticeKind = '';
+    let keepSessionsPinned = true;
+    let addProfileOpen = false;
+    let activeDeviceFlow = null;
+    let devicePollTimer = null;
+
+    function formatProfileOption(p) {
+      const meta = [p.login, p.account_type].filter(Boolean).join(' · ');
+      return meta ? `${p.name} (${meta})` : p.name;
+    }
+
+    function stopDevicePoll() {
+      if (devicePollTimer) {
+        clearInterval(devicePollTimer);
+        devicePollTimer = null;
+      }
+    }
+
+    function wireProfileControls(currentProfile) {
+      const pinBox = document.getElementById('keepPinned');
+      if (pinBox) {
+        pinBox.onchange = () => { keepSessionsPinned = pinBox.checked; };
+      }
+
+      const sel = document.getElementById('profileSelect');
+      if (sel) {
+        sel.onchange = async () => {
+          const want = sel.value;
+          profilePending = true;
+          profileNotice = `Switching to ${want}…`;
+          profileNoticeKind = '';
+          sel.disabled = true;
+          const note = document.getElementById('profileNote');
+          if (note) { note.className = 'profile-note'; note.textContent = profileNotice; }
+          try {
+            const res = await fetch('/api/config/profile', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                profile: want,
+                persist: true,
+                apply_to_existing: !keepSessionsPinned
+              })
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+            profileNotice = `Switched default profile to ${want}.`;
+            profileNoticeKind = 'ok';
+            profilePending = false;
+            await Promise.all([loadHealth(), loadUsage(), loadModels()]);
+          } catch (err) {
+            sel.value = currentProfile;
+            profileNotice = `Could not switch profile: ${err.message}.` +
+              ' An API key is required when one is configured.';
+            profileNoticeKind = 'err';
+            if (note) { note.className = 'profile-note err'; note.textContent = profileNotice; }
+          } finally {
+            sel.disabled = false;
+            profilePending = false;
+          }
+        };
+      }
+
+      const refreshBtn = document.getElementById('refreshTokenBtn');
+      if (refreshBtn) {
+        refreshBtn.onclick = async () => {
+          profilePending = true;
+          refreshBtn.disabled = true;
+          profileNotice = `Refreshing token for ${currentProfile}…`;
+          profileNoticeKind = '';
+          const note = document.getElementById('profileNote');
+          if (note) { note.className = 'profile-note'; note.textContent = profileNotice; }
+          try {
+            const res = await fetch('/api/config/profiles/refresh', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ profile: currentProfile })
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+            profileNotice = `Token refreshed for ${currentProfile}.`;
+            profileNoticeKind = 'ok';
+            profilePending = false;
+            await Promise.all([loadHealth(), loadUsage(), loadModels()]);
+          } catch (err) {
+            profileNotice = `Token refresh failed: ${err.message}`;
+            profileNoticeKind = 'err';
+            if (note) { note.className = 'profile-note err'; note.textContent = profileNotice; }
+          } finally {
+            refreshBtn.disabled = false;
+            profilePending = false;
+          }
+        };
+      }
+
+      const toggleAddBtn = document.getElementById('toggleAddProfileBtn');
+      if (toggleAddBtn) {
+        toggleAddBtn.onclick = () => {
+          addProfileOpen = !addProfileOpen;
+          if (!addProfileOpen) {
+            stopDevicePoll();
+            activeDeviceFlow = null;
+          }
+          loadHealth();
+        };
+      }
+
+      const startBtn = document.getElementById('startAddProfileBtn');
+      if (startBtn) {
+        startBtn.onclick = async () => {
+          const nameInput = document.getElementById('newProfileName');
+          const tierInput = document.getElementById('newProfileTier');
+          const name = (nameInput?.value || '').trim();
+          const account_type = tierInput?.value || 'individual';
+          if (!name) {
+            profileNotice = 'Enter a profile name first.';
+            profileNoticeKind = 'err';
+            const note = document.getElementById('profileNote');
+            if (note) { note.className = 'profile-note err'; note.textContent = profileNotice; }
+            return;
+          }
+          startBtn.disabled = true;
+          profileNotice = 'Starting GitHub Device Flow…';
+          profileNoticeKind = '';
+          const note = document.getElementById('profileNote');
+          if (note) { note.className = 'profile-note'; note.textContent = profileNotice; }
+          try {
+            const res = await fetch('/api/config/profiles/device/start', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name, account_type })
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+            activeDeviceFlow = d;
+            profileNotice = 'Waiting for GitHub authorization in your browser…';
+            profileNoticeKind = '';
+            loadHealth();
+            stopDevicePoll();
+            const pollMs = Math.max(2000, Number(d.interval || 5) * 1000);
+            devicePollTimer = setInterval(async () => {
+              if (!activeDeviceFlow) { stopDevicePoll(); return; }
+              try {
+                const stRes = await fetch(
+                  `/api/config/profiles/device/status?flow_id=${encodeURIComponent(activeDeviceFlow.flow_id)}`
+                );
+                if (!stRes.ok) return;
+                const st = await stRes.json();
+                if (st.status === 'completed') {
+                  stopDevicePoll();
+                  activeDeviceFlow = null;
+                  addProfileOpen = false;
+                  profileNotice = `Added profile "${st.name}" (${st.profile?.login || st.account_type}).`;
+                  profileNoticeKind = 'ok';
+                  await Promise.all([loadHealth(), loadUsage(), loadModels()]);
+                } else if (st.status === 'failed') {
+                  stopDevicePoll();
+                  activeDeviceFlow = null;
+                  profileNotice = `Enrollment failed: ${st.error || 'unknown error'}`;
+                  profileNoticeKind = 'err';
+                  loadHealth();
+                }
+              } catch (_) {}
+            }, pollMs);
+          } catch (err) {
+            profileNotice = `Could not start enrollment: ${err.message}`;
+            profileNoticeKind = 'err';
+            if (note) { note.className = 'profile-note err'; note.textContent = profileNotice; }
+            startBtn.disabled = false;
+          }
+        };
+      }
+    }
+
     function wireDebugToggle() {
       const btn = document.getElementById('debugToggle');
       if (!btn) return;
@@ -250,11 +426,70 @@
 
       const tok = h.copilot_token || {};
       const exp = tok.present ? duration(tok.expires_in_seconds) : '—';
-      // A refresh landing while the toggle is in flight would rebuild the
-      // button from a reading the server is about to supersede, snapping it
-      // back for a moment. The rest of the page still updates.
-      if (!debugPending) {
+      // A refresh landing while a control is in flight (or while the user is
+      // typing in the inline add-profile form) would wipe their input.
+      const typingInAddForm = document.activeElement && document.activeElement.id === 'newProfileName';
+      if (!debugPending && !profilePending && !typingInAddForm) {
+        const profiles = Array.isArray(h.profiles) ? h.profiles : [];
+        const activeName = h.active_profile || (profiles.find(p => p.active)?.name) || 'default';
+        const activeObj = profiles.find(p => p.name === activeName);
+        const pinned = Number(h.pinned_sessions ?? 0);
+        const pinLabel = pinned > 0
+          ? `Keep active sessions pinned (${pinned} pinned)`
+          : 'Keep active sessions pinned';
+
+        const selectorOrLabel = profiles.length > 1
+          ? `<select class="profile-select" id="profileSelect" ` +
+            `title="Switch the active upstream GitHub Copilot account. Applies transparently to the next client request.">` +
+            profiles.map(p =>
+              `<option value="${esc(p.name)}"${p.name === activeName ? ' selected' : ''}>` +
+              `${esc(formatProfileOption(p))}</option>`
+            ).join('') + `</select>`
+          : `<span class="value" style="margin-top:0.15rem">${esc(activeObj ? formatProfileOption(activeObj) : activeName)}</span>`;
+
+        const pinHtml = profiles.length > 1
+          ? `<label class="profile-pin" title="When checked, ongoing Claude Code and Codex conversations stay on the profile that started them; only new sessions use the new default.">` +
+            `<input type="checkbox" id="keepPinned"${keepSessionsPinned ? ' checked' : ''} />` +
+            `<span>${esc(pinLabel)}</span></label>`
+          : '';
+
+        let addFormHtml = '';
+        if (addProfileOpen) {
+          if (activeDeviceFlow) {
+            addFormHtml =
+              `<div class="profile-add-box">` +
+              `<div class="device-code-box">` +
+              `<span>Visit <a href="${esc(activeDeviceFlow.verification_uri)}" target="_blank" rel="noopener">${esc(activeDeviceFlow.verification_uri)}</a> and enter:</span>` +
+              `<span class="device-code">${esc(activeDeviceFlow.user_code)}</span>` +
+              `</div></div>`;
+          } else {
+            addFormHtml =
+              `<div class="profile-add-box">` +
+              `<div class="profile-add-row">` +
+              `<input type="text" id="newProfileName" placeholder="Profile name (e.g. personal-2)" />` +
+              `<select id="newProfileTier">` +
+              `<option value="individual">individual</option>` +
+              `<option value="business">business</option>` +
+              `<option value="enterprise">enterprise</option>` +
+              `</select>` +
+              `<button type="button" id="startAddProfileBtn">Sign in with GitHub</button>` +
+              `</div></div>`;
+          }
+        }
+
+        const profileHtml =
+          `<div class="stat stat-wide"><div class="label">Default profile</div>` +
+          `<div class="profile-controls">` +
+          selectorOrLabel +
+          `<button type="button" class="profile-btn" id="refreshTokenBtn" title="Immediately refresh the Copilot token and model catalog for the active profile.">↻ Refresh token</button>` +
+          `<button type="button" class="profile-btn" id="toggleAddProfileBtn">${addProfileOpen ? 'Cancel' : '+ Add profile'}</button>` +
+          `</div>` +
+          pinHtml +
+          addFormHtml +
+          `<div class="profile-note${profileNoticeKind ? ' ' + profileNoticeKind : ''}" id="profileNote">${esc(profileNotice)}</div></div>`;
+
         document.getElementById('proxy').innerHTML =
+          profileHtml +
           stat('Uptime', duration(h.uptime_seconds)) +
           stat('Token expires in', exp,
                tok.present && tok.expires_in_seconds < 300 ? 'warn' : '') +
@@ -267,6 +502,7 @@
           `<button class="toggle${h.debug ? ' on' : ''}" id="debugToggle" ` +
           `title="Record request and response bodies. Applies from the next request; not saved to config, so it lapses on restart.">` +
           `<span class="knob"></span>${h.debug ? 'on' : 'off'}</button></div>`;
+        wireProfileControls(activeName);
         wireDebugToggle();
       }
 

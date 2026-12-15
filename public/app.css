@@ -363,6 +363,97 @@ details.fold[open] > summary { border-bottom: 1px solid var(--border); }
 .toggle.on .knob::after { transform: translateX(11px); background: var(--warn); }
 .toggle:disabled { opacity: 0.6; cursor: progress; }
 
+.profile-select {
+  margin-top: 0.25rem;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.3rem 0.6rem;
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  max-width: 100%;
+  cursor: pointer;
+}
+.profile-select:hover:not(:disabled) { border-color: var(--muted); }
+.profile-select:focus { outline: none; border-color: var(--accent); }
+.profile-select:disabled { opacity: 0.6; cursor: progress; }
+.stat-wide { grid-column: 1 / -1; }
+.profile-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.6rem;
+}
+.profile-btn {
+  margin-top: 0.25rem;
+  padding: 0.28rem 0.6rem;
+  font-size: 0.8rem;
+}
+.profile-add-box {
+  margin-top: 0.6rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  display: grid;
+  gap: 0.5rem;
+}
+.profile-add-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.profile-add-row input[type="text"] {
+  padding: 0.3rem 0.55rem;
+  font-size: 0.82rem;
+  width: 150px;
+}
+.profile-add-row select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.3rem 0.5rem;
+  font: inherit;
+  font-size: 0.82rem;
+}
+.device-code-box {
+  font-size: 0.82rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.device-code {
+  font-family: var(--mono);
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.15rem 0.5rem;
+  letter-spacing: 0.08em;
+}
+.profile-note { font-size: 0.75rem; color: var(--muted); margin-top: 0.25rem; }
+.profile-note.ok { color: var(--ok); }
+.profile-note.err { color: var(--danger); }
+.profile-pin {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.profile-pin input { margin: 0; accent-color: var(--accent); }
+
 .empty { color: var(--muted); padding: 1.25rem 1rem; text-align: center; font-size: 0.875rem; }
 
 .scroll-y { max-height: 420px; overflow-y: auto; }

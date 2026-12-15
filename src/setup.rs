@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, FuzzySelect, Input, Select};
-use ghc_proxy::config::{self, AccountType, Config, ModelMappings};
+use ghc_proxy::config::{self, AccountType, Config, ModelMappings, ProfileConfig};
 use ghc_proxy::{auth, state::AppState};
 
 /// The result of a completed wizard run.
@@ -68,17 +68,114 @@ pub async fn run(starting: Config, claudecode_flag: bool) -> Option<Outcome> {
     cfg.port = settings.port;
     cfg.account_type = settings.account_type;
 
-    // --- Step 2: GitHub authentication -----------------------------------
-    section("GitHub authentication");
+    // --- Step 2: GitHub account profiles ---------------------------------
+    section("GitHub account profiles");
     let client = reqwest::Client::new();
-    let token = match auth::resolve_github_token(&client).await {
-        Some(t) => t,
-        None => {
-            eprintln!("Could not obtain a GitHub token. Setup cancelled.");
-            return None;
+    let mut configured_tokens: BTreeMap<String, String> = BTreeMap::new();
+    let mut profiles = cfg.profiles.clone();
+    let mut round = 0usize;
+    loop {
+        let default_name = if round == 0 {
+            cfg.default_profile
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "default".to_string())
+        } else {
+            format!("account-{}", profiles.len() + 1)
+        };
+        let default_tier = profiles
+            .get(&default_name)
+            .map(|p| p.account_type)
+            .unwrap_or(cfg.account_type);
+        let entry = match tokio::task::spawn_blocking(move || {
+            prompt_profile_entry(&default_name, default_tier)
+        })
+        .await
+        {
+            Ok(Ok(e)) => e,
+            _ => return cancelled(),
+        };
+
+        let custom_path = profiles
+            .get(&entry.name)
+            .and_then(|p| p.token_file.clone());
+        let token = match auth::resolve_profile_github_token(
+            &client,
+            &entry.name,
+            custom_path.as_deref(),
+            true,
+        )
+        .await
+        {
+            Some(t) => t,
+            None => {
+                eprintln!(
+                    "Could not obtain a GitHub token for profile '{}'. Setup cancelled.",
+                    entry.name
+                );
+                return None;
+            }
+        };
+        println!("✓ GitHub token ready for profile '{}'.", entry.name);
+        profiles.insert(
+            entry.name.clone(),
+            ProfileConfig {
+                account_type: entry.account_type,
+                token_file: custom_path,
+            },
+        );
+        configured_tokens.insert(entry.name.clone(), token);
+        round += 1;
+
+        let add_another = matches!(
+            tokio::task::spawn_blocking(prompt_add_another_profile).await,
+            Ok(Ok(true))
+        );
+        if !add_another {
+            break;
+        }
+    }
+
+    let profile_names: Vec<String> = profiles.keys().cloned().collect();
+    let default_profile = if profile_names.len() == 1 {
+        profile_names[0].clone()
+    } else {
+        let current = cfg.default_profile.clone();
+        let names_for_prompt = profile_names.clone();
+        match tokio::task::spawn_blocking(move || {
+            prompt_default_profile(&names_for_prompt, current.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(selected)) => selected,
+            _ => profile_names[0].clone(),
         }
     };
-    println!("✓ GitHub token ready.");
+
+    cfg.profiles = profiles;
+    cfg.default_profile = Some(default_profile.clone());
+    if let Some(p) = cfg.profiles.get(&default_profile) {
+        cfg.account_type = p.account_type;
+    }
+
+    let token = match configured_tokens.get(&default_profile).cloned() {
+        Some(t) => t,
+        None => {
+            let custom_path = cfg
+                .profiles
+                .get(&default_profile)
+                .and_then(|p| p.token_file.as_deref());
+            match auth::resolve_profile_github_token(&client, &default_profile, custom_path, true)
+                .await
+            {
+                Some(t) => t,
+                None => {
+                    eprintln!("Could not obtain a GitHub token. Setup cancelled.");
+                    return None;
+                }
+            }
+        }
+    };
 
     // --- Step 3: fetch the model catalog ---------------------------------
     section("Available models");
@@ -217,6 +314,65 @@ fn prompt_model_mappings(model_ids: Vec<String>) -> dialoguer::Result<ModelMappi
     Ok(ModelMappings { exact, prefix })
 }
 
+struct ProfileEntry {
+    name: String,
+    account_type: AccountType,
+}
+
+fn prompt_profile_entry(
+    default_name: &str,
+    default_tier: AccountType,
+) -> dialoguer::Result<ProfileEntry> {
+    let theme = ColorfulTheme::default();
+    let name: String = Input::with_theme(&theme)
+        .with_prompt("Profile name (letters, digits, - or _)")
+        .default(default_name.to_string())
+        .validate_with(|input: &String| -> Result<(), &str> {
+            if config::is_valid_profile_name(input.trim()) {
+                Ok(())
+            } else {
+                Err("Use 1-64 ASCII letters, digits, '-' or '_'")
+            }
+        })
+        .interact_text()?;
+    let types = [
+        AccountType::Individual,
+        AccountType::Business,
+        AccountType::Enterprise,
+    ];
+    let current = types.iter().position(|t| *t == default_tier).unwrap_or(0);
+    let idx = Select::with_theme(&theme)
+        .with_prompt(format!("Account type for profile '{}'", name.trim()))
+        .items(types)
+        .default(current)
+        .interact()?;
+    Ok(ProfileEntry {
+        name: name.trim().to_string(),
+        account_type: types[idx],
+    })
+}
+
+fn prompt_add_another_profile() -> dialoguer::Result<bool> {
+    let theme = ColorfulTheme::default();
+    Confirm::with_theme(&theme)
+        .with_prompt("Add another GitHub account profile?")
+        .default(false)
+        .interact()
+}
+
+fn prompt_default_profile(names: &[String], current: Option<&str>) -> dialoguer::Result<String> {
+    let theme = ColorfulTheme::default();
+    let default_idx = current
+        .and_then(|c| names.iter().position(|n| n == c))
+        .unwrap_or(0);
+    let idx = Select::with_theme(&theme)
+        .with_prompt("Initial default profile")
+        .items(names)
+        .default(default_idx)
+        .interact()?;
+    Ok(names[idx].clone())
+}
+
 fn prompt_claude_code() -> dialoguer::Result<bool> {
     let theme = ColorfulTheme::default();
     Confirm::with_theme(&theme)
@@ -235,7 +391,7 @@ async fn fetch_model_ids(cfg: &Config, token: &str) -> Vec<String> {
     if state.load_models().await.is_err() {
         return Vec::new();
     }
-    let guard = state.models.read().await;
+    let guard = state.models_snapshot().await;
     let mut ids: Vec<String> = guard
         .as_ref()
         .and_then(|m| m.get("data"))

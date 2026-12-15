@@ -1,6 +1,9 @@
 //! ghc-proxy binary entry point: CLI handling and server startup.
 
-use ghc_proxy::{auth, config, server, state::AppState};
+use ghc_proxy::{
+    auth, config, server,
+    state::{AppState, ProfileInput},
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -20,6 +23,8 @@ struct Cli {
     address: Option<String>,
     debug: Option<bool>,
     account_type: Option<String>,
+    profile: Option<String>,
+    add_profiles: Vec<String>,
     config: bool,
     version: bool,
     help: bool,
@@ -35,6 +40,32 @@ struct Cli {
     fetch_version: Option<bool>,
     update_config: bool,
     auto_upgrade: Option<bool>,
+}
+
+/// Parses a `--add-profile` specification (`<name>` or `<name>:<account_type>`).
+fn parse_profile_spec(
+    spec: &str,
+    fallback_tier: config::AccountType,
+) -> Result<(String, config::AccountType), String> {
+    let (raw_name, raw_tier) = match spec.split_once(':') {
+        Some((n, t)) => (n.trim(), Some(t.trim())),
+        None => (spec.trim(), None),
+    };
+    if !config::is_valid_profile_name(raw_name) {
+        return Err("name must be 1-64 ASCII letters, digits, '-' or '_'".to_string());
+    }
+    let tier = match raw_tier {
+        None | Some("") => fallback_tier,
+        Some("individual") => config::AccountType::Individual,
+        Some("business") => config::AccountType::Business,
+        Some("enterprise") => config::AccountType::Enterprise,
+        Some(other) => {
+            return Err(format!(
+                "unknown account_type '{other}'; expected individual, business, or enterprise"
+            ));
+        }
+    };
+    Ok((raw_name.to_string(), tier))
 }
 
 fn parse_args() -> Cli {
@@ -85,6 +116,14 @@ fn parse_args() -> Cli {
             "--account-type" => {
                 cli.account_type = args.next();
             }
+            "--profile" => {
+                cli.profile = args.next();
+            }
+            "--add-profile" => {
+                if let Some(v) = args.next() {
+                    cli.add_profiles.push(v);
+                }
+            }
             other => {
                 eprintln!("Unknown option: {other}");
             }
@@ -114,6 +153,9 @@ Options:
       --debug             Enable debug mode
       --no-debug          Disable debug mode
       --account-type <type> Set account type (individual/business/enterprise)
+      --profile <name>    Select the active default profile at startup (or with auth/check-usage)
+      --add-profile <spec> Add/enroll a profile at startup: <name> or <name>:<account_type>
+                          (may be passed multiple times)
   -c, --config            Generate default config file
       auth                Authenticate with GitHub and exit (CI/headless flows)
       check-usage         Print Copilot quota/usage and exit
@@ -137,6 +179,8 @@ Environment Variables:
   GHC_PROXY_PORT                    Override listen port
   GHC_PROXY_DEBUG                   Enable debug mode (true/1)
   GHC_PROXY_ACCOUNT_TYPE            Set account type
+  GHC_PROXY_PROFILE                 Select default profile name
+  GHC_PROXY_PROFILE_<NAME>_TOKEN    GitHub token for a named profile
   GHC_PROXY_VSCODE_VERSION          Override VS Code version
   GHC_PROXY_API_VERSION             Override API version
   GHC_PROXY_COPILOT_VERSION         Override Copilot version
@@ -752,6 +796,55 @@ async fn main() {
     }
     if cli.auth {
         let client = reqwest::Client::new();
+        if let Some(ref profile_name) = cli.profile {
+            if !config::is_valid_profile_name(profile_name) {
+                eprintln!(
+                    "Invalid profile name '{profile_name}': use 1-64 ASCII letters, digits, '-' or '_'"
+                );
+                std::process::exit(1);
+            }
+            let path = auth::profile_token_file_path(profile_name, None);
+            match auth::device_flow_for_profile(&client, profile_name).await {
+                Some(token) => {
+                    auth::save_token_to_path(&path, &token);
+                    println!("Authenticated profile '{profile_name}'. Token saved to:");
+                    println!("  {}", path.display());
+                    if cli.show_token {
+                        println!("  token: {token}");
+                    }
+                    if let Ok(mut cfg) = config::load_config_with_options(false) {
+                        let tier = cli
+                            .account_type
+                            .as_deref()
+                            .map(|s| config::AccountType::from(s.to_string()))
+                            .or_else(|| cfg.profiles.get(profile_name).map(|p| p.account_type))
+                            .unwrap_or(cfg.account_type);
+                        let existing_path = cfg
+                            .profiles
+                            .get(profile_name)
+                            .and_then(|p| p.token_file.clone());
+                        cfg.profiles.insert(
+                            profile_name.clone(),
+                            config::ProfileConfig {
+                                account_type: tier,
+                                token_file: existing_path,
+                            },
+                        );
+                        if cfg.default_profile.is_none() {
+                            cfg.default_profile = Some(profile_name.clone());
+                        }
+                        if let Err(e) = config::write_config(&cfg) {
+                            eprintln!("Warning: could not update config.yaml with profile: {e}");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("Authentication failed for profile '{profile_name}'.");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         match auth::resolve_github_token(&client).await {
             Some(token) => {
                 println!("Authenticated. Token saved to:");
@@ -771,7 +864,25 @@ async fn main() {
         let mut cfg = load_config_or_exit(cli.update_config);
         cfg.show_token = cfg.show_token || cli.show_token;
         let client = reqwest::Client::new();
-        let Some(github_token) = auth::resolve_github_token(&client).await else {
+        let active_name = cli.profile.clone().or_else(|| cfg.default_profile.clone());
+        let github_token = if let Some(ref name) = active_name {
+            if let Some(profile) = cfg.profiles.get(name) {
+                cfg.account_type = profile.account_type;
+                cfg.default_profile = Some(name.clone());
+                auth::resolve_profile_github_token(
+                    &client,
+                    name,
+                    profile.token_file.as_deref(),
+                    setup::is_interactive(),
+                )
+                .await
+            } else {
+                auth::resolve_github_token(&client).await
+            }
+        } else {
+            auth::resolve_github_token(&client).await
+        };
+        let Some(github_token) = github_token else {
             eprintln!("No GitHub token available.");
             std::process::exit(1);
         };
@@ -893,6 +1004,39 @@ async fn main() {
         cfg.account_type = account_type.into();
         tracing::info!("✓ Overriding account_type from CLI");
     }
+    let added_profiles_from_cli = !cli.add_profiles.is_empty();
+    for spec in &cli.add_profiles {
+        match parse_profile_spec(spec, cfg.account_type) {
+            Ok((name, tier)) => {
+                let existing_path = cfg.profiles.get(&name).and_then(|p| p.token_file.clone());
+                cfg.profiles.insert(
+                    name.clone(),
+                    config::ProfileConfig {
+                        account_type: tier,
+                        token_file: existing_path,
+                    },
+                );
+                if cfg.default_profile.is_none() {
+                    cfg.default_profile = Some(name.clone());
+                }
+                tracing::info!("✓ Registered profile '{name}' ({tier}) from CLI");
+            }
+            Err(e) => {
+                eprintln!("Invalid --add-profile '{spec}': {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(profile) = cli.profile {
+        if !config::is_valid_profile_name(&profile) {
+            eprintln!(
+                "Invalid --profile '{profile}': use 1-64 ASCII letters, digits, '-' or '_'"
+            );
+            std::process::exit(1);
+        }
+        tracing::info!("✓ Overriding default_profile from CLI: {profile}");
+        cfg.default_profile = Some(profile);
+    }
     if cli.show_token {
         cfg.show_token = true;
     }
@@ -936,34 +1080,140 @@ async fn main() {
         tracing::debug!("Debug mode enabled");
     }
 
-    // Resolve a GitHub token (env var, saved file, or Device Flow).
+    // Resolve GitHub token(s) for either named profiles or legacy single-account mode.
     let bootstrap_client = reqwest::Client::new();
-    let github_token = match auth::resolve_github_token(&bootstrap_client).await {
-        Some(t) => t,
-        None => {
+    let app_state = if !cfg.profiles.is_empty() {
+        let active_name = cfg
+            .default_profile
+            .clone()
+            .filter(|n| cfg.profiles.contains_key(n))
+            .unwrap_or_else(|| cfg.profiles.keys().next().unwrap().clone());
+        cfg.default_profile = Some(active_name.clone());
+        if let Some(p) = cfg.profiles.get(&active_name) {
+            cfg.account_type = p.account_type;
+        }
+
+        let interactive = setup::is_interactive();
+        let mut loaded_profiles: Vec<ProfileInput> = Vec::new();
+        for (name, profile_cfg) in &cfg.profiles {
+            if !config::is_valid_profile_name(name) {
+                tracing::warn!("Skipping invalid profile name '{name}'");
+                continue;
+            }
+            match auth::resolve_profile_github_token(
+                &bootstrap_client,
+                name,
+                profile_cfg.token_file.as_deref(),
+                interactive,
+            )
+            .await
+            {
+                Some(token) => {
+                    let login = auth::fetch_github_login(&bootstrap_client, &token).await;
+                    loaded_profiles.push(ProfileInput {
+                        name: name.clone(),
+                        account_type: profile_cfg.account_type,
+                        github_token: token,
+                        login,
+                    });
+                }
+                None => {
+                    tracing::warn!(
+                        "No GitHub token available for profile '{name}'; run `ghc-proxy auth --profile {name}` to enroll it"
+                    );
+                }
+            }
+        }
+
+        if loaded_profiles.is_empty() {
             eprintln!("\n{}", "=".repeat(60));
-            eprintln!("ERROR: No GitHub token available!");
-            eprintln!("Options:");
-            eprintln!("  1. Set GITHUB_TOKEN environment variable");
-            eprintln!(
-                "  2. Create github_token.txt in {}",
-                config::config_dir().display()
-            );
-            eprintln!("  3. Run again for interactive Device Flow auth");
+            eprintln!("ERROR: No GitHub tokens available for any configured profile!");
+            eprintln!("Run `ghc-proxy auth --profile <name>` or set GHC_PROXY_PROFILE_<NAME>_TOKEN.");
             eprintln!("{}", "=".repeat(60));
             std::process::exit(1);
         }
+
+        if added_profiles_from_cli {
+            if let Err(e) = config::write_config(&cfg) {
+                tracing::warn!("Could not persist CLI profiles to config.yaml: {e}");
+            }
+        }
+
+        let resolved_active = if loaded_profiles.iter().any(|p| p.name == active_name) {
+            active_name
+        } else {
+            loaded_profiles[0].name.clone()
+        };
+        tracing::info!(
+            "✓ Loaded {} profile(s); active default profile: '{}'",
+            loaded_profiles.len(),
+            resolved_active
+        );
+        Arc::new(AppState::new_with_profiles(
+            cfg,
+            loaded_profiles,
+            resolved_active,
+        ))
+    } else {
+        let github_token = match auth::resolve_github_token(&bootstrap_client).await {
+            Some(t) => t,
+            None => {
+                eprintln!("\n{}", "=".repeat(60));
+                eprintln!("ERROR: No GitHub token available!");
+                eprintln!("Options:");
+                eprintln!("  1. Set GITHUB_TOKEN environment variable");
+                eprintln!(
+                    "  2. Create github_token.txt in {}",
+                    config::config_dir().display()
+                );
+                eprintln!("  3. Run again for interactive Device Flow auth");
+                eprintln!("{}", "=".repeat(60));
+                std::process::exit(1);
+            }
+        };
+        let login = auth::fetch_github_login(&bootstrap_client, &github_token).await;
+        let account_type = cfg.account_type;
+        Arc::new(AppState::new_with_profiles(
+            cfg,
+            vec![ProfileInput {
+                name: "default".to_string(),
+                account_type,
+                github_token,
+                login,
+            }],
+            "default".to_string(),
+        ))
     };
 
-    let app_state = Arc::new(AppState::new(cfg, github_token));
-
-    // Prime the Copilot token and model list.
+    // Prime the active profile's Copilot token and model list, then prime any
+    // standby profiles in the background so switching is instant.
     if let Err(e) = app_state.refresh_copilot_token().await {
         eprintln!("Fatal error: {e}");
         std::process::exit(1);
     }
     if let Err(e) = app_state.load_models().await {
         tracing::warn!("{e}");
+    }
+    {
+        let state = app_state.clone();
+        tokio::spawn(async move {
+            state.prime_standby_profiles().await;
+        });
+    }
+
+    // Proactively auto-refresh Copilot tokens for ALL loaded profiles before
+    // they expire (checks every 60s, refreshes anything within 180s of expiry).
+    {
+        let state = app_state.clone();
+        tokio::spawn(async move {
+            let period = std::time::Duration::from_secs(60);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                interval.tick().await;
+                state.refresh_expiring_tokens(180).await;
+            }
+        });
     }
 
     // Keep model catalog fresh without restart.
@@ -1286,5 +1536,20 @@ mod tests {
     #[test]
     fn rejects_non_object_root() {
         assert!(merge_claude_settings(Some("[1, 2, 3]"), "http://x").is_err());
+    }
+
+    #[test]
+    fn parse_profile_spec_handles_name_and_optional_tier() {
+        use super::config::AccountType;
+        assert_eq!(
+            super::parse_profile_spec("personal", AccountType::Individual).unwrap(),
+            ("personal".into(), AccountType::Individual)
+        );
+        assert_eq!(
+            super::parse_profile_spec("work:enterprise", AccountType::Individual).unwrap(),
+            ("work".into(), AccountType::Enterprise)
+        );
+        assert!(super::parse_profile_spec("../bad:individual", AccountType::Individual).is_err());
+        assert!(super::parse_profile_spec("work:unknown", AccountType::Individual).is_err());
     }
 }

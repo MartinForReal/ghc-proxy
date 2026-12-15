@@ -9,6 +9,9 @@ use std::sync::Mutex;
 pub struct RequestRecord {
     pub id: String,
     pub timestamp: String,
+    /// Named account profile that served this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub endpoint: String,
     pub model: String,
     pub translated_model: Option<String>,
@@ -286,6 +289,7 @@ mod tests {
         RequestRecord {
             id: endpoint.to_string(),
             timestamp: String::new(),
+            profile: None,
             endpoint: endpoint.to_string(),
             model: "m".into(),
             translated_model: None,

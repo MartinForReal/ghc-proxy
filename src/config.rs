@@ -88,6 +88,27 @@ impl std::fmt::Display for AccountType {
     }
 }
 
+/// Named account profile entry in `config.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub account_type: AccountType,
+    /// Optional custom path to this profile's saved GitHub token file.
+    /// Defaults to `<config-dir>/profiles/<name>/github_token.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+}
+
+/// Returns true when `name` is safe to use as a profile identifier and
+/// directory name (non-empty ASCII alphanumerics, `-`, or `_`).
+pub fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Model name mapping table (exact + prefix).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelMappings {
@@ -191,6 +212,13 @@ pub struct Config {
     /// context limits, reasoning levels, and visibility.
     #[serde(default)]
     pub codex_model_catalog: Option<String>,
+    /// Named GitHub Copilot account profiles (`name -> ProfileConfig`).
+    /// Empty for legacy single-account configurations.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+    /// Active/default profile name when `profiles` is non-empty.
+    #[serde(default)]
+    pub default_profile: Option<String>,
 }
 
 fn default_address() -> String {
@@ -260,14 +288,26 @@ impl Default for Config {
             manual_approve: false,
             api_key: None,
             codex_model_catalog: None,
+            profiles: BTreeMap::new(),
+            default_profile: None,
         }
     }
 }
 
 impl Config {
-    /// Upstream Copilot API base URL, derived from the configured account type.
+    /// Account type for the currently selected default profile, falling back
+    /// to the top-level `account_type` for single-account configs.
+    pub fn effective_account_type(&self) -> AccountType {
+        self.default_profile
+            .as_deref()
+            .and_then(|name| self.profiles.get(name))
+            .map(|p| p.account_type)
+            .unwrap_or(self.account_type)
+    }
+
+    /// Upstream Copilot API base URL, derived from the effective account type.
     pub fn copilot_base_url(&self) -> &'static str {
-        match self.account_type {
+        match self.effective_account_type() {
             AccountType::Individual => "https://api.githubcopilot.com",
             AccountType::Business => "https://api.business.githubcopilot.com",
             AccountType::Enterprise => "https://api.enterprise.githubcopilot.com",
@@ -435,6 +475,27 @@ pub fn render_config_yaml(cfg: &Config) -> String {
     s.push_str("# GitHub Copilot Account Type\n");
     s.push_str("# Options: \"individual\" | \"business\" | \"enterprise\"\n");
     let _ = writeln!(s, "account_type: {}", cfg.account_type);
+    if !cfg.profiles.is_empty() || cfg.default_profile.is_some() {
+        s.push('\n');
+        s.push_str("# Named Account Profiles\n");
+        if let Some(ref active) = cfg.default_profile {
+            if !active.is_empty() {
+                let _ = writeln!(s, "default_profile: {}", yaml_scalar(active));
+            }
+        }
+        if !cfg.profiles.is_empty() {
+            s.push_str("profiles:\n");
+            for (name, profile) in &cfg.profiles {
+                let _ = writeln!(s, "  {}:", yaml_scalar(name));
+                let _ = writeln!(s, "    account_type: {}", profile.account_type);
+                if let Some(ref tf) = profile.token_file {
+                    if !tf.is_empty() {
+                        let _ = writeln!(s, "    token_file: {}", yaml_scalar(tf));
+                    }
+                }
+            }
+        }
+    }
     s.push('\n');
     s.push_str("# Header version strings (only affect request headers to Copilot API)\n");
     let _ = writeln!(s, "vscode_version: \"{}\"", cfg.vscode_version);
@@ -645,6 +706,13 @@ pub fn load_config_with_options(write_back_on_migration: bool) -> Result<Config,
     if let Ok(val) = std::env::var("GHC_PROXY_ACCOUNT_TYPE") {
         cfg.account_type = val.into();
         tracing::info!("✓ Overriding account_type from GHC_PROXY_ACCOUNT_TYPE");
+    }
+    if let Ok(val) = std::env::var("GHC_PROXY_PROFILE") {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            tracing::info!("✓ Overriding default_profile from GHC_PROXY_PROFILE: {trimmed}");
+            cfg.default_profile = Some(trimmed);
+        }
     }
     if let Ok(val) = std::env::var("GHC_PROXY_VSCODE_VERSION") {
         tracing::info!(
@@ -1192,5 +1260,49 @@ mod tests {
                 .map(String::as_str),
             Some(DEFAULT_OPUS)
         );
+    }
+
+    #[test]
+    fn profiles_round_trip_through_yaml_and_select_effective_tier() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "personal".into(),
+            ProfileConfig {
+                account_type: AccountType::Individual,
+                token_file: None,
+            },
+        );
+        cfg.profiles.insert(
+            "work".into(),
+            ProfileConfig {
+                account_type: AccountType::Enterprise,
+                token_file: Some("/secure/work.txt".into()),
+            },
+        );
+        cfg.default_profile = Some("work".into());
+
+        let yaml = render_config_yaml(&cfg);
+        let parsed: Config = serde_norway::from_str(&yaml).expect("profiles yaml parses");
+        assert_eq!(parsed.default_profile.as_deref(), Some("work"));
+        assert_eq!(parsed.profiles.len(), 2);
+        assert_eq!(
+            parsed.profiles["work"].token_file.as_deref(),
+            Some("/secure/work.txt")
+        );
+        assert_eq!(parsed.effective_account_type(), AccountType::Enterprise);
+        assert_eq!(
+            parsed.copilot_base_url(),
+            "https://api.enterprise.githubcopilot.com"
+        );
+    }
+
+    #[test]
+    fn profile_name_validation_rejects_traversal_and_empty() {
+        assert!(is_valid_profile_name("personal"));
+        assert!(is_valid_profile_name("work_corp-01"));
+        assert!(!is_valid_profile_name(""));
+        assert!(!is_valid_profile_name("../etc"));
+        assert!(!is_valid_profile_name("a/b"));
+        assert!(!is_valid_profile_name("has space"));
     }
 }

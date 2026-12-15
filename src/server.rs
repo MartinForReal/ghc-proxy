@@ -6,7 +6,9 @@ mod request_json;
 use crate::anthropic::{self, AnthropicStreamState};
 use crate::gemini;
 use crate::responses as codex;
-use crate::state::{CopilotEndpoint, CopilotUrl, SharedState};
+use crate::state::{
+    CopilotEndpoint, CopilotUrl, DeviceFlowState, DeviceFlowStatus, ProfileRuntime, SharedState,
+};
 use crate::store::RequestRecord;
 use crate::translate;
 use crate::util;
@@ -63,6 +65,17 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/audit/summary", get(api_audit_summary))
         .route("/api/config/reload", post(api_reload_config))
         .route("/api/config/debug", post(api_set_debug))
+        .route("/api/config/profile", post(api_set_profile))
+        .route("/api/config/profiles/refresh", post(api_refresh_profile))
+        .route(
+            "/api/config/profiles/device/start",
+            post(api_start_profile_device_flow),
+        )
+        .route(
+            "/api/config/profiles/device/status",
+            get(api_profile_device_flow_status),
+        )
+        .route("/api/profiles", get(api_get_profiles))
         .route("/api/models", get(get_models))
         .route("/v1beta/models/{model_action}", post(gemini_generate))
         .route("/openapi.json", get(openapi_spec))
@@ -461,6 +474,7 @@ fn record_failure(
     state.store.add(RequestRecord {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: now_iso(),
+        profile: Some(state.active_profile_name()),
         endpoint: endpoint.to_string(),
         model: model.to_string(),
         translated_model: translated.filter(|t| *t != model).map(String::from),
@@ -627,6 +641,7 @@ impl StreamRecorder {
         let rec = RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: endpoint.to_string(),
             translated_model: (translated != model).then(|| translated.clone()),
             model,
@@ -818,7 +833,7 @@ async fn get_models(
     {
         tracing::warn!("model refresh failed: {e}");
     }
-    let models = state.models.read().await;
+    let models = state.models_snapshot().await;
     if params.contains_key("client_version") {
         let template = match state.config_snapshot().codex_model_catalog {
             Some(path) => match std::fs::read_to_string(&path)
@@ -1032,8 +1047,8 @@ async fn get_models_full(State(state): State<SharedState>) -> Response {
     {
         tracing::warn!("model refresh failed: {e}");
     }
-    let models = state.models.read().await;
-    Json(models.clone().unwrap_or(Value::Null)).into_response()
+    let models = state.models_snapshot().await;
+    Json(models.unwrap_or(Value::Null)).into_response()
 }
 
 /// OpenAI-compatible single model retrieval (`GET /v1/models/{model}`).
@@ -1240,6 +1255,7 @@ async fn chat_completions(State(state): State<SharedState>, body: Bytes) -> Resp
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: "/v1/chat/completions".into(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated),
@@ -1282,18 +1298,47 @@ async fn chat_completions(State(state): State<SharedState>, body: Bytes) -> Resp
 // Responses (Codex)
 // ---------------------------------------------------------------------------
 
+/// Extracts sticky conversation keys from a `/v1/responses` payload using
+/// fields unmodified Codex/OpenAI clients already send.
+fn extract_responses_sticky_keys(req: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(prev) = req
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        keys.push(format!("response:{prev}"));
+    }
+    if let Some(cache_key) = req
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        keys.push(format!("cache:{cache_key}"));
+    }
+    if let Some(sid) = extract_session_id(req) {
+        keys.push(format!("session:{sid}"));
+    }
+    keys
+}
+
 async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     let start = Instant::now();
-    if let Err(e) = state.ensure_copilot_token().await {
+    let mut req = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let sticky_keys = extract_responses_sticky_keys(&req);
+    let profile = state.resolve_profile_for_keys(&sticky_keys);
+
+    if let Err(e) = state.ensure_copilot_token_for(&profile).await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     if let Err(e) = state.apply_request_gate("/v1/responses").await {
         return error_response(StatusCode::TOO_MANY_REQUESTS, e);
     }
-    let mut req = match parse_body(&body) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let original_model = req
         .get("model")
         .and_then(|m| m.as_str())
@@ -1305,7 +1350,7 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     }
 
     if !state
-        .model_supports_endpoint(&translated, "/responses")
+        .model_supports_endpoint_for(&profile, &translated, "/responses")
         .await
     {
         return (
@@ -1336,11 +1381,11 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     let vision = codex::has_input_image(&input);
     let agent = codex::is_agent_initiator(&input);
 
-    let mut headers = state.copilot_headers(vision).await;
+    let mut headers = state.copilot_headers_for(&profile, vision).await;
     set_initiator(&mut headers, agent);
 
     let req_size = body.len();
-    let url = state.copilot_url(CopilotEndpoint::Responses);
+    let url = state.copilot_url_for(&profile, CopilotEndpoint::Responses);
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let payload = serde_json::to_vec(&req).unwrap_or_default();
     log_debug_request(&state, "/v1/responses", &req);
@@ -1348,6 +1393,7 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     if is_stream {
         return stream_responses(
             state.clone(),
+            profile,
             &url,
             headers,
             payload,
@@ -1370,21 +1416,26 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
             ),
         );
     };
+    state.record_quota_headers_for(&profile, resp.headers());
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     let resp_size = text.len();
     log_debug_response(&state, "/v1/responses", &text);
     if status.is_success() {
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(resp_id) = parsed.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            state.pin_keys_to_profile(&[format!("response:{resp_id}")], &profile.name);
+        }
         let usage = util::responses_usage(&parsed.get("usage").cloned().unwrap_or(json!({})));
         let billed = util::copilot_billed_nano_aiu(&parsed);
         let cache_saved = util::cache_saving_nano_aiu(&parsed, &usage);
         let (tool_count, tool_names) = extract_tools_from_request(&req);
         let cost = calculate_cost(&translated, &usage);
-        let premium_multiplier = state.model_premium_multiplier(&translated).await;
+        let premium_multiplier = state.model_premium_multiplier_for(&profile, &translated).await;
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(profile.name.clone()),
             endpoint: "/v1/responses".into(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated),
@@ -1520,11 +1571,13 @@ async fn handle_ws_responses(mut socket: WebSocket, state: SharedState) {
         .unwrap_or_default()
         .to_string();
     let translated = translate::translate(&state.model_mappings(), &original_model);
+    let sticky_keys = extract_responses_sticky_keys(&req);
+    let profile = state.resolve_profile_for_keys(&sticky_keys);
 
     // The transport is only available for models that advertise it, and saying
     // so beats an opaque upstream rejection.
     if !state
-        .model_supports_endpoint(&translated, WS_RESPONSES_ENDPOINT)
+        .model_supports_endpoint_for(&profile, &translated, WS_RESPONSES_ENDPOINT)
         .await
     {
         record_failure(
@@ -1552,7 +1605,7 @@ async fn handle_ws_responses(mut socket: WebSocket, state: SharedState) {
         return;
     }
 
-    if let Err(e) = state.ensure_copilot_token().await {
+    if let Err(e) = state.ensure_copilot_token_for(&profile).await {
         record_failure(
             &state,
             "ws:/responses",
@@ -1576,7 +1629,7 @@ async fn handle_ws_responses(mut socket: WebSocket, state: SharedState) {
         *m = json!(translated);
     }
 
-    let (url, headers) = state.ws_responses_upstream().await;
+    let (url, headers) = state.ws_responses_upstream_for(&profile).await;
     log_debug_request(&state, "ws:/responses", &upstream_req);
 
     let mut request =
@@ -1789,6 +1842,7 @@ async fn pump_ws_responses(
     state.store.add(RequestRecord {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: now_iso(),
+        profile: Some(state.active_profile_name()),
         endpoint: "ws:/responses".into(),
         model: original_model.clone(),
         translated_model: (translated != original_model).then_some(translated),
@@ -1898,7 +1952,12 @@ async fn messages(
         req["model"] = Value::String(translated.clone());
     }
 
-    if let Err(e) = state.ensure_copilot_token().await {
+    let sticky_keys: Vec<String> = extract_session_id(&req)
+        .map(|sid| vec![format!("session:{sid}")])
+        .unwrap_or_default();
+    let profile = state.resolve_profile_for_keys(&sticky_keys);
+
+    if let Err(e) = state.ensure_copilot_token_for(&profile).await {
         return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     if let Err(e) = state.apply_request_gate("/v1/messages").await {
@@ -1913,9 +1972,10 @@ async fn messages(
     // request, so measuring it there would report the proxy's version of it and
     // re-serialise the whole body on every attempt to do so.
     let req_size = body.len();
-    if state.use_direct_anthropic(&translated).await {
+    if state.use_direct_anthropic_for(&profile, &translated).await {
         messages_direct(
             state,
+            profile,
             req,
             original_model,
             translated,
@@ -1925,7 +1985,16 @@ async fn messages(
         )
         .await
     } else {
-        messages_translated(state, req, original_model, translated, req_size, start).await
+        messages_translated(
+            state,
+            profile,
+            req,
+            original_model,
+            translated,
+            req_size,
+            start,
+        )
+        .await
     }
 }
 
@@ -1942,6 +2011,7 @@ fn client_beta_header(headers: &HeaderMap) -> Option<String> {
 /// needs.
 async fn apply_anthropic_beta(
     state: &SharedState,
+    profile: &ProfileRuntime,
     headers: &mut HeaderMap,
     model: &str,
     req: &Value,
@@ -1954,7 +2024,7 @@ async fn apply_anthropic_beta(
     // `[1m]` variant, or by sending the beta itself. Deriving it from the
     // catalog alone would put every request on the extended-context tier and
     // leave the standard variant with nothing to distinguish it.
-    if wants_1m && state.model_supports_1m(model).await {
+    if wants_1m && state.model_supports_1m_for(profile, model).await {
         derived.push(anthropic::CONTEXT_1M_BETA);
     }
     // `context_management` is rejected with a misleading "Extra inputs are not
@@ -1971,6 +2041,7 @@ async fn apply_anthropic_beta(
 
 async fn messages_direct(
     state: SharedState,
+    profile: std::sync::Arc<ProfileRuntime>,
     req: Value,
     original_model: String,
     translated: String,
@@ -1987,11 +2058,12 @@ async fn messages_direct(
                 .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
         })
         .unwrap_or(false);
-    let mut headers = state.copilot_headers(vision).await;
+    let mut headers = state.copilot_headers_for(&profile, vision).await;
     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     let (_, wants_1m) = translate::split_context_1m(&original_model);
     apply_anthropic_beta(
         &state,
+        &profile,
         &mut headers,
         &translated,
         &req,
@@ -2001,7 +2073,7 @@ async fn messages_direct(
     .await;
     set_initiator(&mut headers, agent);
 
-    let url = state.copilot_url(CopilotEndpoint::Messages);
+    let url = state.copilot_url_for(&profile, CopilotEndpoint::Messages);
     let is_stream = req.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
 
     let mut current = req.clone();
@@ -2144,6 +2216,7 @@ async fn messages_direct(
             state.store.add(RequestRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_iso(),
+                profile: Some(profile.name.clone()),
                 endpoint: "/v1/messages".into(),
                 model: original_model.clone(),
                 translated_model: (translated != original_model).then_some(translated.clone()),
@@ -2220,6 +2293,7 @@ async fn messages_direct(
 
 async fn messages_translated(
     state: SharedState,
+    profile: std::sync::Arc<ProfileRuntime>,
     req: Value,
     original_model: String,
     translated: String,
@@ -2245,8 +2319,8 @@ async fn messages_translated(
                 })
             })
             .unwrap_or(false);
-        let url = state.copilot_url(CopilotEndpoint::ChatCompletions);
-        let mut headers = state.copilot_headers(vision).await;
+        let url = state.copilot_url_for(&profile, CopilotEndpoint::ChatCompletions);
+        let mut headers = state.copilot_headers_for(&profile, vision).await;
         set_initiator(&mut headers, agent);
         let payload = serde_json::to_vec(&openai_req).unwrap_or_default();
         log_debug_request(&state, "/v1/messages", &openai_req);
@@ -2305,6 +2379,7 @@ async fn messages_translated(
             state.store.add(RequestRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: now_iso(),
+                profile: Some(profile.name.clone()),
                 endpoint: "/v1/messages".into(),
                 model: original_model.clone(),
                 translated_model: (translated != original_model).then_some(translated.clone()),
@@ -2407,11 +2482,16 @@ async fn count_tokens(
                 .model_supports_endpoint(&translated, "/v1/messages")
                 .await);
     if native_count {
+        let sticky_keys: Vec<String> = extract_session_id(&req)
+            .map(|sid| vec![format!("session:{sid}")])
+            .unwrap_or_default();
+        let profile = state.resolve_profile_for_keys(&sticky_keys);
         let vision = anthropic::has_image(&req);
-        let mut headers = state.copilot_headers(vision).await;
+        let mut headers = state.copilot_headers_for(&profile, vision).await;
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         apply_anthropic_beta(
             &state,
+            &profile,
             &mut headers,
             &translated,
             &req,
@@ -2419,7 +2499,7 @@ async fn count_tokens(
             translate::split_context_1m(&original_model).1,
         )
         .await;
-        let url = state.copilot_url(CopilotEndpoint::CountTokens);
+        let url = state.copilot_url_for(&profile, CopilotEndpoint::CountTokens);
         // Counting writes no cache entry, so the ttl is irrelevant here.
         let payload = serde_json::to_vec(&anthropic::sanitize_anthropic_request(&req, false))
             .unwrap_or_default();
@@ -2590,6 +2670,7 @@ async fn gemini_generate(
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: "/v1beta/models".into(),
             model: raw_model.clone(),
             translated_model: (translated != raw_model).then_some(translated),
@@ -2759,6 +2840,7 @@ async fn stream_gemini(
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: "/v1beta/models".to_string(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated.clone()),
@@ -2841,6 +2923,7 @@ async fn embeddings(State(state): State<SharedState>, body: Bytes) -> Response {
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: "/v1/embeddings".into(),
             model: model.clone(),
             translated_model: None,
@@ -2923,11 +3006,16 @@ async fn health(
     let model_count = state.model_count().await;
     let stats = state.store.stats();
     let ready = token_present && model_count > 0;
+    let active_profile = state.active_profile_name();
+    let profiles = state.profile_summaries().await;
     let body = json!({
         "status": if ready { "ok" } else { "degraded" },
         "ready": ready,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_seconds": state.uptime_secs(),
+        "active_profile": active_profile,
+        "profiles": profiles,
+        "pinned_sessions": state.pinned_session_count(),
         "copilot_token": {
             "present": token_present,
             "expires_in_seconds": token_expires_in,
@@ -3183,6 +3271,7 @@ async fn stream_openai(
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: endpoint.to_string(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated.clone()),
@@ -3223,6 +3312,7 @@ async fn stream_openai(
 #[allow(clippy::too_many_arguments)]
 async fn stream_responses(
     state: SharedState,
+    profile: std::sync::Arc<ProfileRuntime>,
     url: &CopilotUrl,
     headers: HeaderMap,
     payload: Vec<u8>,
@@ -3243,7 +3333,7 @@ async fn stream_responses(
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::GATEWAY_TIMEOUT, e.to_string()),
     };
-    state.record_quota_headers(upstream.headers());
+    state.record_quota_headers_for(&profile, upstream.headers());
     let status = upstream.status().as_u16();
     // A non-2xx upstream returns a JSON error body, not an SSE stream. Forward
     // it as a normal error response instead of wrapping it in a 200 "stream",
@@ -3290,7 +3380,21 @@ async fn stream_responses(
                 let Some(data) = util::sse_data(&line) else { continue };
                 if data == "[DONE]" || data.is_empty() { continue; }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if v.get("type").and_then(|t| t.as_str()) == Some("response.completed") {
+                    let ev_type = v.get("type").and_then(|t| t.as_str());
+                    if matches!(ev_type, Some("response.created") | Some("response.completed")) {
+                        if let Some(resp_id) = v
+                            .get("response")
+                            .and_then(|r| r.get("id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            state.pin_keys_to_profile(
+                                &[format!("response:{resp_id}")],
+                                &profile.name,
+                            );
+                        }
+                    }
+                    if ev_type == Some("response.completed") {
                         completed = true;
                         let raw = v.get("response").and_then(|r| r.get("usage")).cloned().unwrap_or(json!({}));
                         usage = util::responses_usage(&raw);
@@ -3323,6 +3427,7 @@ async fn stream_responses(
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(profile.name.clone()),
             endpoint: "/v1/responses".to_string(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated.clone()),
@@ -3639,6 +3744,7 @@ async fn stream_anthropic_translated(
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
+            profile: Some(state.active_profile_name()),
             endpoint: "/v1/messages".to_string(),
             model: original_model.clone(),
             translated_model: (translated != original_model).then_some(translated.clone()),
@@ -4246,6 +4352,305 @@ async fn api_set_debug(State(state): State<SharedState>, body: Option<Json<Value
     Json(json!({ "ok": true, "debug": debug })).into_response()
 }
 
+/// Lists all loaded account profiles and identifies the active default.
+async fn api_get_profiles(State(state): State<SharedState>) -> Response {
+    let active = state.active_profile_name();
+    let profiles = state.profile_summaries().await;
+    Json(json!({
+        "default_profile": active,
+        "profiles": profiles,
+        "pinned_sessions": state.pinned_session_count(),
+    }))
+    .into_response()
+}
+
+/// Switches the active default profile at runtime so subsequent requests from
+/// downstream clients (Codex, Claude Code, etc.) transparently use the newly
+/// selected account without client reconfiguration.
+async fn api_set_profile(State(state): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Some(Json(v)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "expected a JSON body of {\"profile\": \"<name>\"}"
+            })),
+        )
+            .into_response();
+    };
+    let Some(name) = v.get("profile").and_then(Value::as_str).map(str::trim) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "expected a JSON body of {\"profile\": \"<name>\"}"
+            })),
+        )
+            .into_response();
+    };
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "profile name must not be empty"
+            })),
+        )
+            .into_response();
+    }
+    let persist = v.get("persist").and_then(Value::as_bool).unwrap_or(true);
+    let apply_to_existing = v
+        .get("apply_to_existing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match state
+        .switch_default_profile(name, persist, apply_to_existing)
+        .await
+    {
+        Ok(summary) => Json(json!({
+            "ok": true,
+            "default_profile": summary.name,
+            "profile": summary,
+            "pinned_sessions": state.pinned_session_count(),
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("Unknown profile") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (
+                status,
+                Json(json!({
+                    "ok": false,
+                    "error": e,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Forces an immediate Copilot token (and model catalog) refresh for the named
+/// profile, or the active default profile when `profile` is omitted.
+async fn api_refresh_profile(
+    State(state): State<SharedState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let target = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("profile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match state.refresh_profile_token(target).await {
+        Ok(summary) => Json(json!({
+            "ok": true,
+            "profile": summary,
+        }))
+        .into_response(),
+        Err(e) => {
+            let status = if e.starts_with("Unknown profile") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, Json(json!({ "ok": false, "error": e }))).into_response()
+        }
+    }
+}
+
+/// Starts a GitHub Device Flow from the admin console to enroll a new named
+/// profile (or re-authenticate an existing one when `reauth: true`) without
+/// restarting the proxy or colliding with any existing token file.
+async fn api_start_profile_device_flow(
+    State(state): State<SharedState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let Some(Json(v)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "expected JSON body {\"name\": \"<profile>\", \"account_type\": \"individual|business|enterprise\"}"
+            })),
+        )
+            .into_response();
+    };
+    let Some(name) = v
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "profile name is required" })),
+        )
+            .into_response();
+    };
+    let reauth = v.get("reauth").and_then(Value::as_bool).unwrap_or(false);
+    let account_type = match v
+        .get("account_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => crate::config::AccountType::Individual,
+        Some("individual") => crate::config::AccountType::Individual,
+        Some("business") => crate::config::AccountType::Business,
+        Some("enterprise") => crate::config::AccountType::Enterprise,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("unknown account_type '{other}'; expected individual, business, or enterprise")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let token_path = match state.validate_profile_token_target(name, reauth) {
+        Ok(p) => p,
+        Err(e) => {
+            let status = if e.contains("already exists")
+                || e.contains("conflicts")
+                || e.contains("already in progress")
+            {
+                StatusCode::CONFLICT
+            } else if e.starts_with("Unknown profile") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, Json(json!({ "ok": false, "error": e }))).into_response();
+        }
+    };
+
+    let challenge = match crate::auth::start_device_flow(&state.http).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    let flow_id = uuid::Uuid::new_v4().to_string();
+    let flow_state = DeviceFlowState {
+        flow_id: flow_id.clone(),
+        name: name.to_string(),
+        account_type,
+        reauth,
+        user_code: challenge.user_code.clone(),
+        verification_uri: challenge.verification_uri.clone(),
+        expires_in: challenge.expires_in,
+        interval: challenge.interval,
+        outcome: DeviceFlowStatus::Pending,
+    };
+    state
+        .device_flows
+        .write()
+        .unwrap()
+        .insert(flow_id.clone(), flow_state.clone());
+
+    // Poll GitHub in the background until authorized, denied, or expired.
+    let bg_state = state.clone();
+    let bg_flow_id = flow_id.clone();
+    let bg_name = name.to_string();
+    tokio::spawn(async move {
+        let mut interval = challenge.interval.max(1);
+        let deadline = Instant::now() + Duration::from_secs(challenge.expires_in);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            match crate::auth::poll_device_flow_once(&bg_state.http, &challenge.device_code).await {
+                crate::auth::DeviceFlowPoll::Pending => continue,
+                crate::auth::DeviceFlowPoll::SlowDown => {
+                    interval += 5;
+                    continue;
+                }
+                crate::auth::DeviceFlowPoll::Authorized(token) => {
+                    let login = crate::auth::fetch_github_login(&bg_state.http, &token).await;
+                    let outcome = match bg_state
+                        .complete_profile_enrollment(
+                            bg_name.clone(),
+                            account_type,
+                            token,
+                            login,
+                            &token_path,
+                            reauth,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(summary) => DeviceFlowStatus::Completed { profile: summary },
+                        Err(err) => DeviceFlowStatus::Failed { error: err },
+                    };
+                    if let Some(entry) = bg_state.device_flows.write().unwrap().get_mut(&bg_flow_id)
+                    {
+                        entry.outcome = outcome;
+                    }
+                    return;
+                }
+                crate::auth::DeviceFlowPoll::Failed(err) => {
+                    if let Some(entry) = bg_state.device_flows.write().unwrap().get_mut(&bg_flow_id)
+                    {
+                        entry.outcome = DeviceFlowStatus::Failed { error: err };
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(entry) = bg_state.device_flows.write().unwrap().get_mut(&bg_flow_id) {
+            entry.outcome = DeviceFlowStatus::Failed {
+                error: "Authorization timed out. Please try again.".to_string(),
+            };
+        }
+    });
+
+    Json(json!({
+        "ok": true,
+        "flow_id": flow_state.flow_id,
+        "name": flow_state.name,
+        "account_type": flow_state.account_type,
+        "reauth": flow_state.reauth,
+        "user_code": flow_state.user_code,
+        "verification_uri": flow_state.verification_uri,
+        "expires_in": flow_state.expires_in,
+        "interval": flow_state.interval,
+    }))
+    .into_response()
+}
+
+/// Returns the current status of a dashboard-initiated Device Flow.
+async fn api_profile_device_flow_status(
+    State(state): State<SharedState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(flow_id) = params.get("flow_id").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "flow_id query parameter is required" })),
+        )
+            .into_response();
+    };
+    let flow = state.device_flows.read().unwrap().get(flow_id).cloned();
+    match flow {
+        Some(f) => Json(f).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Unknown device flow" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_stats(State(state): State<SharedState>) -> Response {
     Json(state.store.stats()).into_response()
 }
@@ -4393,10 +4798,19 @@ async fn api_requests(
     // Several clients share one proxy, so isolating a single session is the
     // difference between reading a log and guessing at one.
     let session = params.get("session").map(|s| s.as_str());
-    let (items, total) = if failed_only || session.is_some() {
+    let profile = params
+        .get("profile")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let (items, total) = if failed_only || session.is_some() || profile.is_some() {
         state.store.filtered_page(per_page, offset, |r| {
             if failed_only && !r.failed() {
                 return false;
+            }
+            if let Some(want_profile) = profile {
+                if r.profile.as_deref() != Some(want_profile) {
+                    return false;
+                }
             }
             match session {
                 Some(want) => r
@@ -4756,13 +5170,14 @@ mod tests {
     async fn gemini_v1_and_v1beta_coexist_with_openai_model_lookup() {
         use tower::ServiceExt;
         let state = test_state();
+        let rt = state.active_profile_runtime();
         {
-            let mut auth = state.tokens.lock().await;
+            let mut auth = rt.tokens.lock().await;
             auth.copilot_token = Some("fixture".into());
             auth.expires_at = u64::MAX;
         }
-        *state.models.write().await = Some(json!({"data":[{"id":"fixture","object":"model"}]}));
-        *state.models_loaded_at.lock().await = Some(Instant::now());
+        *rt.models.write().await = Some(json!({"data":[{"id":"fixture","object":"model"}]}));
+        *rt.models_loaded_at.lock().await = Some(Instant::now());
         let app = router(state);
         for path in [
             "/v1/models/fixture:countTokens",
@@ -5411,5 +5826,208 @@ mod tests {
         ] {
             assert_eq!(anthropic_error_type(status), expected, "status {status}");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_profile_endpoints_list_and_switch_default_profile() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        assert!(is_protected_path("/api/config/profile"));
+        assert!(!is_protected_path("/api/profiles"));
+
+        let state = std::sync::Arc::new(crate::state::AppState::new_with_profiles(
+            crate::config::Config::default(),
+            vec![
+                crate::state::ProfileInput {
+                    name: "personal".into(),
+                    account_type: crate::config::AccountType::Individual,
+                    github_token: "gho_p".into(),
+                    login: Some("alice".into()),
+                },
+                crate::state::ProfileInput {
+                    name: "work".into(),
+                    account_type: crate::config::AccountType::Business,
+                    github_token: "gho_w".into(),
+                    login: Some("alice-work".into()),
+                },
+            ],
+            "personal".into(),
+        ));
+        for (name, tok) in [("personal", "cop_p"), ("work", "cop_w")] {
+            let rt = state.profiles.read().unwrap().get(name).unwrap().clone();
+            let mut t = rt.tokens.lock().await;
+            t.copilot_token = Some(tok.into());
+            t.expires_at = u64::MAX;
+            drop(t);
+            *rt.models.write().await = Some(json!({"data": [{"id": "m"}]}));
+        }
+
+        let app = router(state.clone());
+
+        // GET /api/profiles lists both profiles with personal active.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/profiles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["default_profile"], "personal");
+        assert_eq!(body["profiles"].as_array().unwrap().len(), 2);
+
+        // POST /api/config/profile switches default profile to work.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"profile":"work","persist":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let switched: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(switched["ok"], true);
+        assert_eq!(switched["default_profile"], "work");
+        assert_eq!(state.active_profile_name(), "work");
+
+        // Unknown profile returns 404 without changing active profile.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"profile":"missing","persist":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.active_profile_name(), "work");
+
+        // Missing profile key returns 400.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Pin a session on work, switch back to personal with apply_to_existing=false (pin kept),
+        // then switch with apply_to_existing=true (pin cleared).
+        let keys = extract_responses_sticky_keys(&json!({
+            "previous_response_id": "resp_123",
+            "prompt_cache_key": "cache_abc"
+        }));
+        assert_eq!(keys, vec!["response:resp_123", "cache:cache_abc"]);
+        assert_eq!(state.resolve_profile_for_keys(&keys).name, "work");
+        assert_eq!(state.pinned_session_count(), 2);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"profile":"personal","persist":false,"apply_to_existing":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.active_profile_name(), "personal");
+        assert_eq!(state.resolve_profile_for_keys(&keys).name, "work");
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profile")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"profile":"personal","persist":false,"apply_to_existing":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.pinned_session_count(), 0);
+        assert_eq!(state.resolve_profile_for_keys(&keys).name, "personal");
+
+        // New profile management endpoints are protected by api_key.
+        assert!(is_protected_path("/api/config/profiles/refresh"));
+        assert!(is_protected_path("/api/config/profiles/device/start"));
+        assert!(is_protected_path("/api/config/profiles/device/status"));
+
+        let app2 = router(state.clone());
+        // Case-insensitive conflict returns 409 Conflict.
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profiles/device/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"WORK","account_type":"individual"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Refreshing unknown profile returns 404.
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/profiles/refresh")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"profile":"missing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Unknown flow_id returns 404.
+        let resp = app2
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config/profiles/device/status?flow_id=nope")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

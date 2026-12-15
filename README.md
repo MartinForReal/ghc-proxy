@@ -104,6 +104,8 @@ ghc-proxy [options]
   -a, --address <addr>    Address to listen on (default: 127.0.0.1)
       --debug / --no-debug  Toggle debug mode
       --account-type <t>  Account tier: individual | business | enterprise
+      --profile <name>    Select the active default profile at startup (or with auth/check-usage)
+      --add-profile <spec> Add/enroll a profile at startup (<name> or <name>:<account_type>; repeatable)
   -c, --config            Generate the default config file (non-interactive)
       auth                Authenticate with GitHub and exit (CI/headless)
       check-usage         Print Copilot quota/usage and exit
@@ -238,6 +240,11 @@ upstream_read_timeout_seconds: 900   # max silence from upstream; 0 disables
 | `GET /app.css` | Stylesheet shared by the three dashboard pages |
 | `POST /api/config/reload` | Reload config.yaml without restart |
 | `POST /api/config/debug` | Turn body capture on or off (`{"debug": true}`) |
+| `GET /api/profiles` | List loaded account profiles and the active default |
+| `POST /api/config/profile` | Switch the active default profile at runtime (`{"profile": "work"}`) |
+| `POST /api/config/profiles/refresh` | Force-refresh the Copilot token & model catalog for a profile |
+| `POST /api/config/profiles/device/start` | Start GitHub Device Flow to add (or re-auth) a profile live |
+| `GET /api/config/profiles/device/status` | Poll status of a dashboard-initiated Device Flow (`?flow_id=...`) |
 | `GET /api/stats` | Running totals, including what Copilot billed |
 | `GET /api/cache` | Prompt-cache statistics, overall and per model |
 | `GET /api/requests` | Recent requests (JSON) |

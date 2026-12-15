@@ -29,6 +29,18 @@
     .idle-hot { color: var(--warn); font-weight: 600; }
     .sess { color: var(--accent); cursor: pointer; font-family: var(--mono); }
     .sess:hover { text-decoration: underline; }
+    .prof-badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      padding: 0.08rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .prof-badge:hover { border-color: var(--accent); color: var(--accent); }
     .fail-kind { color: var(--danger); font-size: 0.75em; opacity: 0.85; margin-top: 2px; }
     tr.row-failed td { background: #2d1214; }
     tr.row-failed:hover td { background: #3d181b; }
@@ -128,6 +140,7 @@
           <label title="Capture request and response bodies. Applies from the next request; not saved to config, so it lapses on restart.">
             <input type="checkbox" id="debugToggle" /> Capture bodies
           </label>
+          <span id="profileFilter"></span>
           <span id="sessFilter"></span>
           <span id="filterHint"></span>
         </span>
@@ -136,7 +149,7 @@
         <table>
           <thead>
             <tr>
-              <th></th><th>Time</th>
+              <th></th><th>Time</th><th>Profile</th>
               <th>Endpoint</th><th>Model</th><th>Status</th>
               <th title="Total prompt tokens, with the share served from cache">In</th>
               <th>Out</th>
@@ -1158,9 +1171,13 @@
         const detail = hasBody
           ? detailView(r)
           : `<div class="muted">No body captured for this request. Turn on <b>Capture bodies</b> above and make the call again — it applies from the next request, not retroactively.</div>`;
+        const profCell = r.profile
+          ? `<span class="prof-badge" data-prof="${escapeHtml(r.profile)}" title="Filter requests by profile">${escapeHtml(r.profile)}</span>`
+          : '<span class="muted">—</span>';
         return `<tr class="req-row${ok ? '' : ' row-failed'}" data-id="${escapeHtml(id)}">
           <td class="caret">${open ? '▾' : '▸'}</td>
           <td class="muted">${formatTime(r.timestamp)}</td>
+          <td>${profCell}</td>
           <td>${escapeHtml(r.endpoint)}</td>
           <td>${escapeHtml(model)}</td>
           <td class="${ok ? 'status-ok' : 'status-err'}">${r.status_code}${r.failure_kind ? `<div class="fail-kind">${escapeHtml(r.failure_kind)}</div>` : ''}</td>
@@ -1169,7 +1186,7 @@
           <td>${formatIdle(r)}</td>
           <td>${r.duration}s</td>
         </tr>
-        <tr class="detail-row" data-detail="${escapeHtml(id)}" style="display:${open ? 'table-row' : 'none'}"><td colspan="9">${detail}</td></tr>`;
+        <tr class="detail-row" data-detail="${escapeHtml(id)}" style="display:${open ? 'table-row' : 'none'}"><td colspan="10">${detail}</td></tr>`;
       }).join('');
       document.getElementById('rows').innerHTML = rows;
       sizeDetails();
@@ -1184,6 +1201,13 @@
         });
       });
 
+      document.querySelectorAll('.prof-badge').forEach(el => {
+        el.onclick = (e) => {
+          e.stopPropagation();
+          profileFilter = el.getAttribute('data-prof');
+          page = 1; lastSignature = ''; load();
+        };
+      });
       document.querySelectorAll('.sess').forEach(el => {
         el.onclick = (e) => {
           e.stopPropagation();
@@ -1240,19 +1264,24 @@
       const none = (data.items || []).length === 0;
       empty.style.display = none ? '' : 'none';
       if (none) {
-        empty.textContent = document.getElementById('failedOnly').checked || sessionFilter
+        empty.textContent = document.getElementById('failedOnly').checked || sessionFilter || profileFilter
           ? 'No request matches this filter.'
           : 'No requests recorded yet. Records are kept in memory and reset when the proxy restarts.';
       }
     }
     let sessionFilter = null;
+    let profileFilter = null;
     async function load() {
       const failed = document.getElementById('failedOnly').checked;
       const sq = sessionFilter ? `&session=${encodeURIComponent(sessionFilter)}` : '';
+      const pq = profileFilter ? `&profile=${encodeURIComponent(profileFilter)}` : '';
+      document.getElementById('profileFilter').innerHTML = profileFilter
+        ? `profile <b>${escapeHtml(profileFilter)}</b> <a href="#" id="clearProf">clear</a>`
+        : '';
       document.getElementById('sessFilter').innerHTML = sessionFilter
         ? `session <b>${escapeHtml(sessionFilter)}</b> <a href="#" id="clearSess">clear</a>`
         : '';
-      const res = await fetch(`/api/requests?page=${page}&per_page=${perPage}${failed ? '&failed=true' : ''}${sq}`);
+      const res = await fetch(`/api/requests?page=${page}&per_page=${perPage}${failed ? '&failed=true' : ''}${sq}${pq}`);
       const data = await res.json();
       document.getElementById('filterHint').textContent =
         failed ? `${data.total} failed request(s) — non-2xx, interrupted streams, and client disconnects` : '';
@@ -1262,6 +1291,10 @@
       if (e.target && e.target.id === 'clearSess') {
         e.preventDefault();
         sessionFilter = null; page = 1; lastSignature = ''; load();
+      }
+      if (e.target && e.target.id === 'clearProf') {
+        e.preventDefault();
+        profileFilter = null; page = 1; lastSignature = ''; load();
       }
     });
     document.getElementById('failedOnly').onchange = () => {
