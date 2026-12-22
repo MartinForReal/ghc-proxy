@@ -473,14 +473,8 @@ impl AppState {
     /// Summarizes all loaded profiles for the admin console and `/health`.
     pub async fn profile_summaries(&self) -> Vec<ProfileSummary> {
         let active_name = self.active_profile_name();
-        let runtimes: Vec<Arc<ProfileRuntime>> = {
-            self.profiles
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect()
-        };
+        let runtimes: Vec<Arc<ProfileRuntime>> =
+            { self.profiles.read().unwrap().values().cloned().collect() };
         let mut out = Vec::with_capacity(runtimes.len());
         for rt in runtimes {
             out.push(self.summarize_profile(&rt, rt.name == active_name).await);
@@ -586,13 +580,8 @@ impl AppState {
     /// Returns the names of loaded profiles whose Copilot token is missing or
     /// within `lead_secs` seconds of expiry.
     pub async fn profiles_needing_token_refresh(&self, lead_secs: u64) -> Vec<Arc<ProfileRuntime>> {
-        let runtimes: Vec<Arc<ProfileRuntime>> = self
-            .profiles
-            .read()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let runtimes: Vec<Arc<ProfileRuntime>> =
+            self.profiles.read().unwrap().values().cloned().collect();
         let now = now_secs();
         let mut due = Vec::new();
         for rt in runtimes {
@@ -698,8 +687,7 @@ impl AppState {
         {
             let flows = self.device_flows.read().unwrap();
             if flows.values().any(|f| {
-                matches!(f.outcome, DeviceFlowStatus::Pending)
-                    && f.name.eq_ignore_ascii_case(name)
+                matches!(f.outcome, DeviceFlowStatus::Pending) && f.name.eq_ignore_ascii_case(name)
             }) {
                 return Err(format!(
                     "A login flow is already in progress for profile '{name}'"
@@ -716,10 +704,7 @@ impl AppState {
             let path = if cfg.profiles.is_empty() && name == "default" {
                 auth::token_file_path()
             } else {
-                let custom = cfg
-                    .profiles
-                    .get(name)
-                    .and_then(|p| p.token_file.as_deref());
+                let custom = cfg.profiles.get(name).and_then(|p| p.token_file.as_deref());
                 auth::profile_token_file_path(name, custom)
             };
             return Ok(path);
@@ -751,7 +736,8 @@ impl AppState {
         // same path.
         let target_norm = target.to_string_lossy().to_ascii_lowercase();
         for (existing_name, p) in &cfg.profiles {
-            let existing_path = auth::profile_token_file_path(existing_name, p.token_file.as_deref());
+            let existing_path =
+                auth::profile_token_file_path(existing_name, p.token_file.as_deref());
             if existing_path.to_string_lossy().to_ascii_lowercase() == target_norm {
                 return Err(format!(
                     "Token file path conflicts with existing profile '{existing_name}'"
@@ -764,6 +750,7 @@ impl AppState {
     /// Registers a newly authorized profile (or updates an existing profile's
     /// GitHub token on re-auth), persists its token file and `config.yaml`,
     /// and immediately refreshes its Copilot token and model catalog.
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_profile_enrollment(
         &self,
         name: String,
@@ -811,7 +798,10 @@ impl AppState {
         // Prime Copilot token & model catalog immediately so the profile is
         // ready to serve traffic as soon as the operator switches to it.
         if let Err(e) = self.refresh_copilot_token_for(&rt).await {
-            tracing::warn!("Enrolled profile '{}', but Copilot token refresh failed: {e}", rt.name);
+            tracing::warn!(
+                "Enrolled profile '{}', but Copilot token refresh failed: {e}",
+                rt.name
+            );
         } else if let Err(e) = self.load_models_for(&rt).await {
             tracing::warn!("Enrolled profile '{}', but model load failed: {e}", rt.name);
         }
@@ -1182,7 +1172,10 @@ impl AppState {
         let mut tokens = rt.tokens.lock().await;
         tokens.copilot_token = Some(token);
         tokens.expires_at = expires_at;
-        tracing::info!("Copilot token refreshed successfully for profile '{}'", rt.name);
+        tracing::info!(
+            "Copilot token refreshed successfully for profile '{}'",
+            rt.name
+        );
         Ok(())
     }
 
@@ -1377,6 +1370,37 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Returns the list of `reasoning_effort` levels advertised by the model in
+    /// the cached Copilot catalog (`capabilities.supports.reasoning_effort`).
+    /// Returns an empty vector when the catalog is unavailable or the model
+    /// does not advertise reasoning effort levels.
+    pub async fn model_reasoning_efforts_for(
+        &self,
+        rt: &ProfileRuntime,
+        model: &str,
+    ) -> Vec<String> {
+        let models = rt.models.read().await;
+        models
+            .as_ref()
+            .and_then(|m| m.get("data"))
+            .and_then(|d| d.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|m| m.get("id").and_then(|i| i.as_str()) == Some(model))
+                    .and_then(|m| m.get("capabilities"))
+                    .and_then(|c| c.get("supports"))
+                    .and_then(|s| s.get("reasoning_effort"))
+                    .and_then(|e| e.as_array())
+                    .map(|efforts| {
+                        efforts
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
+    }
+
     /// Fetches the Copilot quota/usage summary for the active profile's
     /// GitHub account via `GET /copilot_internal/user`.
     pub async fn fetch_usage(&self) -> Result<serde_json::Value, String> {
@@ -1403,7 +1427,11 @@ impl AppState {
             .json()
             .await
             .map_err(|e| format!("Failed to parse usage: {e}"))?;
-        if let Some(login) = v.get("login").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(login) = v
+            .get("login")
+            .and_then(|l| l.as_str())
+            .filter(|s| !s.is_empty())
+        {
             *rt.login.write().unwrap() = Some(login.to_string());
         }
         Ok(v)
@@ -1899,7 +1927,11 @@ mod tests {
         assert_eq!(state.active_profile_name(), "personal");
         assert_eq!(state.copilot_base_url(), "https://api.githubcopilot.com");
         assert_eq!(
-            state.copilot_headers(false).await.get("Authorization").unwrap(),
+            state
+                .copilot_headers(false)
+                .await
+                .get("Authorization")
+                .unwrap(),
             "Bearer cop_personal"
         );
         assert_eq!(state.quota_snapshot()["chat"].percent_remaining, 42.0);
@@ -1907,7 +1939,10 @@ mod tests {
         assert!(state.find_model("model-work").await.is_none());
 
         // Switching to an unknown profile fails and keeps personal active.
-        assert!(state.switch_default_profile("nope", false, false).await.is_err());
+        assert!(state
+            .switch_default_profile("nope", false, false)
+            .await
+            .is_err());
         assert_eq!(state.active_profile_name(), "personal");
 
         // Pin an active conversation to personal before switching.
@@ -1916,7 +1951,10 @@ mod tests {
 
         // Switching to work (clear_pins = false) updates default for new sessions
         // while keeping conv-1 pinned to personal.
-        let summary = state.switch_default_profile("work", false, false).await.unwrap();
+        let summary = state
+            .switch_default_profile("work", false, false)
+            .await
+            .unwrap();
         assert_eq!(summary.name, "work");
         assert!(summary.active);
         assert_eq!(summary.login.as_deref(), Some("alice-corp"));
@@ -1930,7 +1968,10 @@ mod tests {
         );
 
         // Switching with clear_pins = true moves existing sessions on next turn.
-        let _ = state.switch_default_profile("work", false, true).await.unwrap();
+        let _ = state
+            .switch_default_profile("work", false, true)
+            .await
+            .unwrap();
         assert_eq!(state.pinned_session_count(), 0);
         assert_eq!(state.resolve_profile_for_keys(&pinned_key).name, "work");
         assert_eq!(
@@ -1938,7 +1979,11 @@ mod tests {
             "https://api.enterprise.githubcopilot.com"
         );
         assert_eq!(
-            state.copilot_headers(false).await.get("Authorization").unwrap(),
+            state
+                .copilot_headers(false)
+                .await
+                .get("Authorization")
+                .unwrap(),
             "Bearer cop_work"
         );
         assert_eq!(state.quota_snapshot().len(), 0);
@@ -1986,9 +2031,7 @@ mod tests {
 
         // Distinct non-existing profile gets its own isolated directory.
         let fresh = format!("fresh-{}", uuid::Uuid::new_v4().simple());
-        let fresh_path = state
-            .validate_profile_token_target(&fresh, false)
-            .unwrap();
+        let fresh_path = state.validate_profile_token_target(&fresh, false).unwrap();
         assert!(fresh_path.to_string_lossy().contains(&fresh));
         assert_ne!(fresh_path, reauth_path);
     }

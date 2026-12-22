@@ -15,13 +15,53 @@ fn arr(v: &Value, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Collects the text from a Gemini `parts` array into a single string.
+/// Collects the non-thought text from a Gemini `parts` array into a single string.
 fn parts_text(parts: &[Value]) -> String {
     parts
         .iter()
+        .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
         .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// Maps Gemini `generationConfig.thinkingConfig` (`thinkingLevel` or
+/// `thinkingBudget`) to an OpenAI `reasoning_effort` string.
+fn thinking_config_to_effort(tc: &Value) -> Option<String> {
+    if let Some(level) = tc
+        .get("thinkingLevel")
+        .or_else(|| tc.get("thinking_level"))
+        .and_then(Value::as_str)
+    {
+        let normalized = level.trim().to_ascii_lowercase();
+        let effort = match normalized.as_str() {
+            "none" | "off" => "none",
+            "minimal" => "minimal",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "extra_high" => "xhigh",
+            "max" => "max",
+            _ => return None,
+        };
+        return Some(effort.to_string());
+    }
+    if let Some(budget) = tc
+        .get("thinkingBudget")
+        .or_else(|| tc.get("thinking_budget"))
+        .and_then(Value::as_i64)
+    {
+        let effort = match budget {
+            0 => "none",
+            b if b < 0 => "medium", // -1 requests dynamic thinking
+            1..=4_096 => "low",
+            4_097..=16_384 => "medium",
+            16_385..=32_768 => "high",
+            _ => "xhigh",
+        };
+        return Some(effort.to_string());
+    }
+    None
 }
 
 /// Whether any content part carries inline image data (vision request).
@@ -231,6 +271,14 @@ pub fn gemini_to_openai(req: &Value, model: &str, stream: bool) -> Value {
                 },
             );
         }
+        if let Some(tc) = gc
+            .get("thinkingConfig")
+            .or_else(|| gc.get("thinking_config"))
+        {
+            if let Some(effort) = thinking_config_to_effort(tc) {
+                out.insert("reasoning_effort".into(), Value::String(effort));
+            }
+        }
     }
 
     // tools.functionDeclarations -> OpenAI function tools.
@@ -290,6 +338,11 @@ fn usage_to_gemini(usage: &Value) -> Value {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(|c| c.as_u64())
         .unwrap_or(0);
+    let thoughts = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|c| c.as_u64())
+        .unwrap_or(0);
     let mut m = json!({
         "promptTokenCount": prompt,
         "candidatesTokenCount": completion,
@@ -297,6 +350,9 @@ fn usage_to_gemini(usage: &Value) -> Value {
     });
     if cached > 0 {
         m["cachedContentTokenCount"] = json!(cached);
+    }
+    if thoughts > 0 {
+        m["thoughtsTokenCount"] = json!(thoughts);
     }
     m
 }
@@ -308,6 +364,14 @@ pub fn openai_to_gemini(resp: &Value) -> Value {
     for (position, choice) in arr(resp, "choices").into_iter().enumerate() {
         let mut parts: Vec<Value> = Vec::new();
         if let Some(message) = choice.get("message") {
+            if let Some(thought) = message
+                .get("reasoning_content")
+                .or_else(|| message.get("reasoning"))
+                .and_then(|c| c.as_str())
+                .filter(|t| !t.is_empty())
+            {
+                parts.push(json!({"text": thought, "thought": true}));
+            }
             if let Some(text) = message.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -361,13 +425,23 @@ impl StreamCandidates {
             if let Some(reason) = choice["finish_reason"].as_str() {
                 *finish = Some(reason.to_owned());
             }
+            let mut parts = Vec::new();
+            if let Some(thought) = choice["delta"]
+                .get("reasoning_content")
+                .or_else(|| choice["delta"].get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                parts.push(json!({"text": thought, "thought": true}));
+            }
             if let Some(text) = choice["delta"]["content"]
                 .as_str()
                 .filter(|t| !t.is_empty())
             {
-                deltas.push(
-                    json!({"index":index,"content":{"role":"model","parts":[{"text":text}]}}),
-                );
+                parts.push(json!({"text": text}));
+            }
+            if !parts.is_empty() {
+                deltas.push(json!({"index":index,"content":{"role":"model","parts":parts}}));
             }
         }
         (!deltas.is_empty()).then(|| json!({"candidates":deltas,"modelVersion":model}))
@@ -658,5 +732,85 @@ mod tests {
         assert_eq!(map_finish_reason(Some("length")), "MAX_TOKENS");
         assert_eq!(map_finish_reason(Some("content_filter")), "SAFETY");
         assert_eq!(map_finish_reason(None), "STOP");
+    }
+
+    #[test]
+    fn thinking_config_maps_to_reasoning_effort() {
+        let by_level = gemini_to_openai(
+            &json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+            }),
+            "gemini-4-neon",
+            false,
+        );
+        assert_eq!(by_level["reasoning_effort"], "high");
+
+        let by_budget = gemini_to_openai(
+            &json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 24000}}
+            }),
+            "gemini-4-neon",
+            false,
+        );
+        assert_eq!(by_budget["reasoning_effort"], "high");
+
+        let zero_budget = gemini_to_openai(
+            &json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"thinking_config": {"thinking_budget": 0}}
+            }),
+            "gemini-4-neon",
+            false,
+        );
+        assert_eq!(zero_budget["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn thought_parts_are_emitted_on_response_and_ignored_on_replay() {
+        let req = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "solve"}]},
+                {"role": "model", "parts": [
+                    {"text": "internal thought", "thought": true},
+                    {"text": "answer"}
+                ]}
+            ]
+        });
+        let openai = gemini_to_openai(&req, "gemini-4-neon", false);
+        assert_eq!(openai["messages"][1]["content"], "answer");
+
+        let resp = json!({
+            "model": "gemini-4-neon",
+            "choices": [{
+                "message": {"reasoning_content": "step 1", "content": "42"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 8,
+                "total_tokens": 18,
+                "completion_tokens_details": {"reasoning_tokens": 5}
+            }
+        });
+        let out = openai_to_gemini(&resp);
+        assert_eq!(
+            out["candidates"][0]["content"]["parts"],
+            json!([{"text": "step 1", "thought": true}, {"text": "42"}])
+        );
+        assert_eq!(out["usageMetadata"]["thoughtsTokenCount"], 5);
+
+        let mut stream = StreamCandidates::default();
+        let ev = stream
+            .observe(
+                &json!({"choices":[{"index":0,"delta":{"reasoning_content":"hmm","content":"ok"}}]}),
+                &json!("gemini-4-neon"),
+            )
+            .unwrap();
+        assert_eq!(
+            ev["candidates"][0]["content"]["parts"],
+            json!([{"text": "hmm", "thought": true}, {"text": "ok"}])
+        );
     }
 }

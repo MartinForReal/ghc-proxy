@@ -213,11 +213,12 @@ pub async fn poll_device_flow_once(client: &reqwest::Client, device_code: &str) 
         Some("expired_token") => {
             DeviceFlowPoll::Failed("Authorization expired. Please try again.".to_string())
         }
-        Some("access_denied") => DeviceFlowPoll::Failed("Authorization denied by user.".to_string()),
-        Some(other) => DeviceFlowPoll::Failed(
-            body.error_description
-                .unwrap_or_else(|| other.to_string()),
-        ),
+        Some("access_denied") => {
+            DeviceFlowPoll::Failed("Authorization denied by user.".to_string())
+        }
+        Some(other) => {
+            DeviceFlowPoll::Failed(body.error_description.unwrap_or_else(|| other.to_string()))
+        }
         None => match body.access_token {
             Some(token) => DeviceFlowPoll::Authorized(token),
             None => DeviceFlowPoll::Pending,

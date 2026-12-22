@@ -1029,9 +1029,7 @@ async fn main() {
     }
     if let Some(profile) = cli.profile {
         if !config::is_valid_profile_name(&profile) {
-            eprintln!(
-                "Invalid --profile '{profile}': use 1-64 ASCII letters, digits, '-' or '_'"
-            );
+            eprintln!("Invalid --profile '{profile}': use 1-64 ASCII letters, digits, '-' or '_'");
             std::process::exit(1);
         }
         tracing::info!("✓ Overriding default_profile from CLI: {profile}");
@@ -1128,7 +1126,9 @@ async fn main() {
         if loaded_profiles.is_empty() {
             eprintln!("\n{}", "=".repeat(60));
             eprintln!("ERROR: No GitHub tokens available for any configured profile!");
-            eprintln!("Run `ghc-proxy auth --profile <name>` or set GHC_PROXY_PROFILE_<NAME>_TOKEN.");
+            eprintln!(
+                "Run `ghc-proxy auth --profile <name>` or set GHC_PROXY_PROFILE_<NAME>_TOKEN."
+            );
             eprintln!("{}", "=".repeat(60));
             std::process::exit(1);
         }

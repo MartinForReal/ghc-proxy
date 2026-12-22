@@ -889,6 +889,25 @@ async fn get_models(
     Json(json!({"object": "list", "data": data, "has_more": false})).into_response()
 }
 
+const DEFAULT_PERSISTENT_INSTRUCTIONS: &str = "## Overview\n\n\
+You are now in persistent mode for this session until explicitly disabled by a later developer message.\n\n\
+In persistent mode, anticipate, identify, and perform useful follow-up tasks beyond immediate deliverables. \
+Proactively look for opportunities to advance the user's underlying goal, even when the user has not explicitly asked you to perform each individual step.\n\n\
+The system-provided deadline refreshes every 12 hours, allowing you to continue working beyond the current deadline for as long as the task requires. \
+Do not rush, compromise on quality, or stop prematurely simply because the deadline is approaching.\n\n\
+## Persistence\n\n\
+Be extremely persistent and ambitious in fulfilling the user's request. \
+If the user specifies a concrete deliverable or success criterion, keep working until you have achieved and verified that outcome.";
+
+fn default_persistent_turn_budget() -> Value {
+    json!({
+        "instructions": "Be extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.",
+        "deadline_template": "The task deadline is {{ deadline }}.",
+        "budget_seconds": 86_400,
+        "refresh_interval_seconds": 43_200,
+    })
+}
+
 fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> Value {
     let models: Vec<Value> = catalog
         .and_then(|m| m.get("data"))
@@ -922,7 +941,7 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                         .and_then(|s| s.get("vision"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let reasoning_efforts: Vec<Value> = supports
+                    let mut reasoning_efforts: Vec<Value> = supports
                         .and_then(|s| s.get("reasoning_effort"))
                         .and_then(Value::as_array)
                         .map(|efforts| {
@@ -938,6 +957,9 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let supports_max_effort = reasoning_efforts
+                        .iter()
+                        .any(|e| e.get("effort").and_then(Value::as_str) == Some("max"));
                     let default_reasoning = reasoning_efforts
                         .iter()
                         .find(|effort| {
@@ -950,6 +972,8 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                     if vision {
                         input_modalities.push(json!("image"));
                     }
+                    let supports_verbosity =
+                        slug.starts_with("gpt-5") || slug.starts_with("gpt-6");
 
                     let fallback = json!({
                         "slug": slug,
@@ -974,8 +998,8 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                         "include_apps_usage_instructions": true,
                         "supports_reasoning_summary_parameter": !reasoning_efforts.is_empty(),
                         "default_reasoning_summary": "auto",
-                        "support_verbosity": slug.starts_with("gpt-5"),
-                        "default_verbosity": if slug.starts_with("gpt-5") { Some("low") } else { None },
+                        "support_verbosity": supports_verbosity,
+                        "default_verbosity": if supports_verbosity { Some("low") } else { None },
                         "apply_patch_tool_type": "freeform",
                         "web_search_tool_type": if vision { "text_and_image" } else { "text" },
                         "truncation_policy": {"mode": "tokens", "limit": 10_000},
@@ -999,6 +1023,41 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                         })
                         .cloned()
                         .unwrap_or(fallback);
+
+                    // Preserve client-only extended modes (such as `ultra` and
+                    // `persistent`) declared in an operator template; the proxy
+                    // adapts them down to the highest upstream-supported effort
+                    // on the wire so Codex can run persistent sessions cleanly.
+                    if let Some(template_levels) = entry
+                        .get("supported_reasoning_levels")
+                        .and_then(Value::as_array)
+                    {
+                        for level in template_levels {
+                            if let Some(effort) = level.get("effort").and_then(Value::as_str) {
+                                if matches!(effort, "ultra" | "persistent")
+                                    && !reasoning_efforts.iter().any(|existing| {
+                                        existing.get("effort").and_then(Value::as_str)
+                                            == Some(effort)
+                                    })
+                                {
+                                    reasoning_efforts.push(level.clone());
+                                }
+                            }
+                        }
+                    }
+                    // Expose Codex persistent mode on high-tier reasoning
+                    // models (`max` effort) even without a custom template.
+                    let has_persistent = reasoning_efforts
+                        .iter()
+                        .any(|e| e.get("effort").and_then(Value::as_str) == Some("persistent"));
+                    if supports_max_effort && !has_persistent {
+                        reasoning_efforts.push(json!({
+                            "effort": "persistent",
+                            "description": "Keep working on long-running tasks",
+                        }));
+                    }
+                    let expose_persistent = supports_max_effort || has_persistent;
+
                     let object = entry.as_object_mut()?;
                     object.insert("slug".into(), json!(slug));
                     object.insert(
@@ -1013,6 +1072,31 @@ fn codex_models_response(catalog: Option<&Value>, template: Option<&Value>) -> V
                         "supported_reasoning_levels".into(),
                         Value::Array(reasoning_efforts),
                     );
+                    if expose_persistent {
+                        let messages = object
+                            .entry("model_messages".to_string())
+                            .or_insert_with(|| json!({}));
+                        if let Some(mm) = messages.as_object_mut() {
+                            if mm
+                                .get("persistent_instructions")
+                                .is_none_or(Value::is_null)
+                            {
+                                mm.insert(
+                                    "persistent_instructions".into(),
+                                    json!(DEFAULT_PERSISTENT_INSTRUCTIONS),
+                                );
+                            }
+                            if mm
+                                .get("persistent_turn_budget")
+                                .is_none_or(Value::is_null)
+                            {
+                                mm.insert(
+                                    "persistent_turn_budget".into(),
+                                    default_persistent_turn_budget(),
+                                );
+                            }
+                        }
+                    }
                     object.insert(
                         "visibility".into(),
                         json!(if model
@@ -1367,15 +1451,10 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     }
 
     // Codex adapters.
-    codex::adapt_tools(&mut req);
-    if let Some(input) = req.get("input").and_then(|i| i.as_array()) {
-        let trimmed = codex::apply_compaction(input);
-        req["input"] = Value::Array(trimmed);
-    }
-    // Copilot rejects this field outright: any value, including the tiers Codex
-    // sends for Fast mode, answers 400 "service_tier is not supported". An
-    // explicit null is accepted, so normalize rather than forward.
-    req["service_tier"] = Value::Null;
+    let supported_efforts = state
+        .model_reasoning_efforts_for(&profile, &translated)
+        .await;
+    codex::adapt_request(&mut req, &supported_efforts);
 
     let input = req.get("input").cloned().unwrap_or(Value::Null);
     let vision = codex::has_input_image(&input);
@@ -1423,7 +1502,11 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
     log_debug_response(&state, "/v1/responses", &text);
     if status.is_success() {
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if let Some(resp_id) = parsed.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(resp_id) = parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             state.pin_keys_to_profile(&[format!("response:{resp_id}")], &profile.name);
         }
         let usage = util::responses_usage(&parsed.get("usage").cloned().unwrap_or(json!({})));
@@ -1431,7 +1514,9 @@ async fn responses(State(state): State<SharedState>, body: Bytes) -> Response {
         let cache_saved = util::cache_saving_nano_aiu(&parsed, &usage);
         let (tool_count, tool_names) = extract_tools_from_request(&req);
         let cost = calculate_cost(&translated, &usage);
-        let premium_multiplier = state.model_premium_multiplier_for(&profile, &translated).await;
+        let premium_multiplier = state
+            .model_premium_multiplier_for(&profile, &translated)
+            .await;
         state.store.add(RequestRecord {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: now_iso(),
@@ -1623,11 +1708,18 @@ async fn handle_ws_responses(mut socket: WebSocket, state: SharedState) {
         return;
     }
 
-    // Forward the model the mapping resolved to, not the alias the client used.
+    // Forward the model the mapping resolved to, not the alias the client used,
+    // and apply the same Codex request adapters as the HTTP `/v1/responses`
+    // surface so `apply_patch`, `compaction`, `service_tier`, and extended
+    // reasoning efforts (`persistent` / `ultra`) work identically over WS.
     let mut upstream_req = req.clone();
     if let Some(m) = upstream_req.get_mut("model") {
         *m = json!(translated);
     }
+    let supported_efforts = state
+        .model_reasoning_efforts_for(&profile, &translated)
+        .await;
+    codex::adapt_request(&mut upstream_req, &supported_efforts);
 
     let (url, headers) = state.ws_responses_upstream_for(&profile).await;
     log_debug_request(&state, "ws:/responses", &upstream_req);
@@ -1677,19 +1769,117 @@ async fn handle_ws_responses(mut socket: WebSocket, state: SharedState) {
         socket,
         upstream,
         state,
+        profile,
         original_model,
         translated,
         req,
+        upstream_req,
         req_size,
         start,
     )
     .await;
 }
 
-/// Relays frames in both directions until the turn ends, accumulating what the
-/// record needs on the way past. Usage only becomes known at
-/// `response.completed`, so the totals are folded in as the events go by rather
-/// than by re-parsing the transcript afterwards.
+struct WsTurn {
+    original_model: String,
+    translated: String,
+    req: Value,
+    req_size: usize,
+    start: Instant,
+    usage: TokenUsage,
+    billed: Option<u64>,
+    cache_saved: Option<i64>,
+    status: u16,
+    failure: Option<&'static str>,
+    resp_size: usize,
+    transcript: String,
+    capture: bool,
+    idle: util::IdleTracker,
+}
+
+impl WsTurn {
+    fn new(
+        original_model: String,
+        translated: String,
+        req: Value,
+        req_size: usize,
+        start: Instant,
+        capture: bool,
+    ) -> Self {
+        Self {
+            original_model,
+            translated,
+            req,
+            req_size,
+            start,
+            usage: TokenUsage::default(),
+            billed: None,
+            cache_saved: None,
+            status: 200,
+            failure: None,
+            resp_size: 0,
+            transcript: String::new(),
+            capture,
+            idle: util::IdleTracker::new(Instant::now()),
+        }
+    }
+
+    async fn finish(self, state: &SharedState, profile: &ProfileRuntime) {
+        let (tool_count, tool_names) = extract_tools_from_request(&self.req);
+        let cost = calculate_cost(&self.translated, &self.usage);
+        let premium_multiplier = state
+            .model_premium_multiplier_for(profile, &self.translated)
+            .await;
+        if self.capture {
+            log_debug_response(state, "ws:/responses", &self.transcript);
+        }
+        state.store.add(RequestRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: now_iso(),
+            profile: Some(profile.name.clone()),
+            endpoint: "ws:/responses".into(),
+            model: self.original_model.clone(),
+            translated_model: (self.translated != self.original_model).then_some(self.translated),
+            status_code: self.status,
+            request_size: self.req_size,
+            response_size: self.resp_size,
+            input_tokens: self.usage.input_tokens,
+            output_tokens: self.usage.output_tokens,
+            // The upstream sends usage only in the terminal event, so reaching
+            // it is exactly what makes the count authoritative.
+            output_tokens_final: Some(self.failure.is_none()),
+            cache_read_input_tokens: self.usage.cache_read_input_tokens,
+            cache_creation_input_tokens: self.usage.cache_creation_input_tokens,
+            reasoning_tokens: (self.usage.reasoning_tokens > 0)
+                .then_some(self.usage.reasoning_tokens),
+            billed_nano_aiu: self.billed,
+            cache_saved_nano_aiu: self.cache_saved,
+            premium_multiplier,
+            upstream_idle_max_ms: Some(self.idle.max_idle_ms_including_now()),
+            keepalive_probes: None,
+            duration: elapsed_secs(self.start),
+            // Both halves use the flag as it stood when the turn opened so a
+            // mid-turn toggle cannot leave a half-captured transcript.
+            request_body: self.capture.then(|| self.req.to_string()),
+            response_body: self.capture.then_some(self.transcript),
+            message_count: None,
+            tool_count: (tool_count > 0).then_some(tool_count),
+            tool_names: (tool_count > 0).then_some(tool_names),
+            stop_reason: None,
+            tools_called: None,
+            is_agent_initiated: None,
+            session_id: extract_session_id(&self.req),
+            prompt_cache_hit: cache_disposition(&self.usage),
+            failure_kind: self.failure.map(String::from),
+            estimated_cost_usd: Some(cost),
+        });
+    }
+}
+
+/// Relays frames in both directions across one or more `response.create` turns
+/// on the same WebSocket connection, recording each turn independently once its
+/// terminal event (`response.completed` / `response.incomplete` /
+/// `response.failed` / `error`) arrives.
 #[allow(clippy::too_many_arguments)]
 async fn pump_ws_responses(
     mut client: WebSocket,
@@ -1697,9 +1887,11 @@ async fn pump_ws_responses(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     state: SharedState,
+    profile: std::sync::Arc<ProfileRuntime>,
     original_model: String,
     translated: String,
     req: Value,
+    upstream_req: Value,
     req_size: usize,
     start: Instant,
 ) {
@@ -1708,13 +1900,9 @@ async fn pump_ws_responses(
 
     let (mut up_tx, mut up_rx) = upstream.split();
 
-    // The first frame was consumed to route the request; send the rewritten one.
-    let mut outbound = req.clone();
-    if let Some(m) = outbound.get_mut("model") {
-        *m = json!(translated);
-    }
+    // The first frame was consumed to route the request; send the adapted one.
     if up_tx
-        .send(WsMessage::Text(outbound.to_string().into()))
+        .send(WsMessage::Text(upstream_req.to_string().into()))
         .await
         .is_err()
     {
@@ -1727,68 +1915,91 @@ async fn pump_ws_responses(
         return;
     }
 
-    let mut usage = TokenUsage::default();
-    // Copilot reports what it billed only on the terminal event.
-    let mut billed: Option<u64> = None;
-    let mut cache_saved: Option<i64> = None;
-    let mut status = 200u16;
-    let mut failure: Option<&'static str> = None;
-    let mut resp_size = 0usize;
-    let mut transcript = String::new();
-    let capture = state.is_debug();
-    let mut idle = util::IdleTracker::new(Instant::now());
+    let mut current_turn = Some(WsTurn::new(
+        original_model,
+        translated,
+        req,
+        req_size,
+        start,
+        state.is_debug(),
+    ));
 
     loop {
         tokio::select! {
-            // Upstream → client. This is where the answer comes from, so it is
-            // also where the turn ends.
+            // Upstream → client.
             frame = up_rx.next() => match frame {
                 Some(Ok(WsMessage::Text(t))) => {
-                    idle.mark_now();
-                    resp_size += t.len();
-                    if capture {
-                        transcript.push_str(&t);
-                        transcript.push('\n');
+                    let mut turn_done = false;
+                    if let Some(turn) = current_turn.as_mut() {
+                        turn.idle.mark_now();
+                        turn.resp_size += t.len();
+                        if turn.capture {
+                            turn.transcript.push_str(&t);
+                            turn.transcript.push('\n');
+                        }
+                        let (done, resp_id) = ws_absorb_event(
+                            &t,
+                            &mut turn.usage,
+                            &mut turn.billed,
+                            &mut turn.cache_saved,
+                            &mut turn.status,
+                            &mut turn.failure,
+                        );
+                        if let Some(id) = resp_id {
+                            state.pin_keys_to_profile(&[format!("response:{id}")], &profile.name);
+                        }
+                        turn_done = done;
                     }
-                    let done = ws_absorb_event(
-                        &t,
-                        &mut usage,
-                        &mut billed,
-                        &mut cache_saved,
-                        &mut status,
-                        &mut failure,
-                    );
                     if client.send(Message::Text(t.as_str().into())).await.is_err() {
-                        failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
-                        status = 499;
+                        if let Some(mut turn) = current_turn.take() {
+                            turn.failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
+                            turn.status = 499;
+                            turn.finish(&state, &profile).await;
+                        }
                         break;
                     }
-                    if done {
-                        break;
+                    if turn_done {
+                        if let Some(turn) = current_turn.take() {
+                            turn.finish(&state, &profile).await;
+                        }
                     }
                 }
                 Some(Ok(WsMessage::Binary(b))) => {
-                    idle.mark_now();
-                    resp_size += b.len();
+                    if let Some(turn) = current_turn.as_mut() {
+                        turn.idle.mark_now();
+                        turn.resp_size += b.len();
+                    }
                     if client.send(Message::Binary(b.to_vec().into())).await.is_err() {
-                        failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
-                        status = 499;
+                        if let Some(mut turn) = current_turn.take() {
+                            turn.failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
+                            turn.status = 499;
+                            turn.finish(&state, &profile).await;
+                        }
                         break;
                     }
                 }
                 Some(Ok(WsMessage::Close(_))) | None => {
-                    // A close before `response.completed` truncated the turn.
-                    if failure.is_none() && status == 200 && usage.output_tokens == 0 {
-                        failure = Some(crate::store::failure::STREAM_INTERRUPTED);
-                        status = 502;
+                    // A close while a turn is still in flight truncated it.
+                    if let Some(mut turn) = current_turn.take() {
+                        if turn.failure.is_none()
+                            && turn.status == 200
+                            && turn.usage.output_tokens == 0
+                        {
+                            turn.failure = Some(crate::store::failure::STREAM_INTERRUPTED);
+                            turn.status = 502;
+                        }
+                        turn.finish(&state, &profile).await;
                     }
                     break;
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     tracing::warn!("[ws:/responses] upstream error: {e}");
-                    failure = Some(crate::store::failure::STREAM_INTERRUPTED);
-                    status = 502;
+                    if let Some(mut turn) = current_turn.take() {
+                        turn.failure = Some(crate::store::failure::STREAM_INTERRUPTED);
+                        turn.status = 502;
+                        turn.finish(&state, &profile).await;
+                    }
                     let _ = client
                         .send(Message::Text(
                             json!({"type": "error", "error": {"code": "stream_interrupted",
@@ -1801,12 +2012,86 @@ async fn pump_ws_responses(
                 }
             },
 
-            // Client → upstream. Kept open for the whole turn: this transport
-            // is bidirectional, and a client may cancel or send another
-            // `response.create` on the same connection.
+            // Client → upstream. Kept open across turns so a client can send
+            // additional `response.create` frames or cancel frames on the same
+            // persistent WebSocket connection.
             frame = client.recv() => match frame {
                 Some(Ok(Message::Text(t))) => {
-                    if up_tx.send(WsMessage::Text(t.as_str().into())).await.is_err() {
+                    let text = t.to_string();
+                    if let Ok(next_req) = serde_json::from_str::<Value>(&text) {
+                        if next_req.get("type").and_then(Value::as_str) == Some(WS_RESPONSE_CREATE) {
+                            let turn_start = Instant::now();
+                            let next_size = text.len();
+                            let next_orig = next_req
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let next_trans =
+                                translate::translate(&state.model_mappings(), &next_orig);
+                            if !state
+                                .model_supports_endpoint_for(
+                                    &profile,
+                                    &next_trans,
+                                    WS_RESPONSES_ENDPOINT,
+                                )
+                                .await
+                            {
+                                record_failure(
+                                    &state,
+                                    "ws:/responses",
+                                    &next_orig,
+                                    Some(&next_trans),
+                                    400,
+                                    crate::store::failure::PRECONDITION,
+                                    next_size,
+                                    capture_json(&state, &next_req),
+                                    None,
+                                    turn_start,
+                                    extract_session_id(&next_req),
+                                );
+                                ws_error(
+                                    &mut client,
+                                    "unsupported_api_for_model",
+                                    &format!(
+                                        "Model '{next_orig}' does not support {WS_RESPONSES_ENDPOINT}. \
+                                         Use POST /v1/responses instead."
+                                    ),
+                                )
+                                .await;
+                                continue;
+                            }
+                            let mut outbound = next_req.clone();
+                            if let Some(m) = outbound.get_mut("model") {
+                                *m = json!(next_trans);
+                            }
+                            let efforts = state
+                                .model_reasoning_efforts_for(&profile, &next_trans)
+                                .await;
+                            codex::adapt_request(&mut outbound, &efforts);
+                            log_debug_request(&state, "ws:/responses", &outbound);
+                            if let Some(prev) = current_turn.take() {
+                                prev.finish(&state, &profile).await;
+                            }
+                            if up_tx
+                                .send(WsMessage::Text(outbound.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            current_turn = Some(WsTurn::new(
+                                next_orig,
+                                next_trans,
+                                next_req,
+                                next_size,
+                                turn_start,
+                                state.is_debug(),
+                            ));
+                            continue;
+                        }
+                    }
+                    if up_tx.send(WsMessage::Text(text.into())).await.is_err() {
                         break;
                     }
                 }
@@ -1816,15 +2101,21 @@ async fn pump_ws_responses(
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => {
-                    failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
-                    status = 499;
+                    if let Some(mut turn) = current_turn.take() {
+                        turn.failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
+                        turn.status = 499;
+                        turn.finish(&state, &profile).await;
+                    }
                     let _ = up_tx.send(WsMessage::Close(None)).await;
                     break;
                 }
                 Some(Ok(_)) => {}
                 Some(Err(_)) => {
-                    failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
-                    status = 499;
+                    if let Some(mut turn) = current_turn.take() {
+                        turn.failure.get_or_insert(crate::store::failure::CLIENT_DISCONNECTED);
+                        turn.status = 499;
+                        turn.finish(&state, &profile).await;
+                    }
                     break;
                 }
             },
@@ -1832,58 +2123,12 @@ async fn pump_ws_responses(
     }
 
     let _ = up_tx.send(WsMessage::Close(None)).await;
-
-    let (tool_count, tool_names) = extract_tools_from_request(&req);
-    let cost = calculate_cost(&translated, &usage);
-    let premium_multiplier = state.model_premium_multiplier(&translated).await;
-    if capture {
-        log_debug_response(&state, "ws:/responses", &transcript);
-    }
-    state.store.add(RequestRecord {
-        id: uuid::Uuid::new_v4().to_string(),
-        timestamp: now_iso(),
-        profile: Some(state.active_profile_name()),
-        endpoint: "ws:/responses".into(),
-        model: original_model.clone(),
-        translated_model: (translated != original_model).then_some(translated),
-        status_code: status,
-        request_size: req_size,
-        response_size: resp_size,
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        // The upstream sends usage only in the terminal event, so reaching it
-        // is exactly what makes the count authoritative.
-        output_tokens_final: Some(failure.is_none()),
-        cache_read_input_tokens: usage.cache_read_input_tokens,
-        cache_creation_input_tokens: usage.cache_creation_input_tokens,
-        reasoning_tokens: (usage.reasoning_tokens > 0).then_some(usage.reasoning_tokens),
-        billed_nano_aiu: billed,
-        cache_saved_nano_aiu: cache_saved,
-        premium_multiplier,
-        upstream_idle_max_ms: Some(idle.max_idle_ms_including_now()),
-        keepalive_probes: None,
-        duration: elapsed_secs(start),
-        // Both halves use the flag as it stood when the stream opened. A socket
-        // can stay open for minutes, so re-reading it here would let a toggle
-        // mid-turn produce a record with the request captured and the response
-        // missing — half a transcript is more misleading than none.
-        request_body: capture.then(|| req.to_string()),
-        response_body: capture.then_some(transcript),
-        message_count: None,
-        tool_count: (tool_count > 0).then_some(tool_count),
-        tool_names: (tool_count > 0).then_some(tool_names),
-        stop_reason: None,
-        tools_called: None,
-        is_agent_initiated: None,
-        session_id: None,
-        prompt_cache_hit: cache_disposition(&usage),
-        failure_kind: failure.map(String::from),
-        estimated_cost_usd: Some(cost),
-    });
 }
 
-/// Folds one upstream event into the running record state. Returns true when
-/// the event terminates the turn.
+/// Folds one upstream event into the running record state. Returns
+/// `(done, response_id)` where `done` is true when the event terminates the
+/// turn and `response_id` carries `/response/id` when present so sticky
+/// sessions stay pinned across follow-up turns.
 fn ws_absorb_event(
     text: &str,
     usage: &mut TokenUsage,
@@ -1891,10 +2136,15 @@ fn ws_absorb_event(
     cache_saved: &mut Option<i64>,
     status: &mut u16,
     failure: &mut Option<&'static str>,
-) -> bool {
+) -> (bool, Option<String>) {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return false;
+        return (false, None);
     };
+    let resp_id = v
+        .pointer("/response/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     // Attached to the terminal event, beside the response rather than inside it.
     if let Some(n) = util::copilot_billed_nano_aiu(&v) {
         *billed = Some(n);
@@ -1926,7 +2176,7 @@ fn ws_absorb_event(
     if let Some(n) = util::cache_saving_nano_aiu(&v, usage) {
         *cache_saved = Some(n);
     }
-    done
+    (done, resp_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -2039,6 +2289,7 @@ async fn apply_anthropic_beta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn messages_direct(
     state: SharedState,
     profile: std::sync::Arc<ProfileRuntime>,
@@ -4633,7 +4884,11 @@ async fn api_profile_device_flow_status(
     State(state): State<SharedState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(flow_id) = params.get("flow_id").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(flow_id) = params
+        .get("flow_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "flow_id query parameter is required" })),
@@ -5710,6 +5965,108 @@ mod tests {
         assert_eq!(model["shell_type"], "local");
         assert_eq!(model["use_responses_lite"], true);
         assert_eq!(model["context_window"], 180_000);
+    }
+
+    #[test]
+    fn codex_catalog_exposes_persistent_mode_and_preserves_template_levels() {
+        let catalog = json!({
+            "data": [{
+                "id": "gpt-6.3-astra",
+                "name": "GPT-6.3 Astra",
+                "model_picker_enabled": true,
+                "supported_endpoints": ["/responses", "ws:/responses"],
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 1_050_000,
+                        "max_prompt_tokens": 1_050_000
+                    },
+                    "supports": {
+                        "reasoning_effort": ["low", "medium", "high", "xhigh", "max"]
+                    }
+                }
+            }]
+        });
+
+        // Without a template, max-capable models get persistent mode + instructions.
+        let fallback = codex_models_response(Some(&catalog), None);
+        let m = &fallback["models"][0];
+        let efforts: Vec<&str> = m["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert!(efforts.contains(&"persistent"));
+        assert_eq!(m["support_verbosity"], true);
+        assert!(m["model_messages"]["persistent_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("persistent mode"));
+        assert_eq!(
+            m["model_messages"]["persistent_turn_budget"]["budget_seconds"],
+            86_400
+        );
+
+        // With a template declaring ultra + persistent + custom instructions, all are kept.
+        let template = json!({
+            "models": [{
+                "slug": "gpt-6.3-astra",
+                "supported_reasoning_levels": [
+                    {"effort": "ultra", "description": "Ultra"},
+                    {"effort": "persistent", "description": "Custom persistent"}
+                ],
+                "model_messages": {
+                    "persistent_instructions": "custom persistent instructions"
+                }
+            }]
+        });
+        let with_tpl = codex_models_response(Some(&catalog), Some(&template));
+        let m2 = &with_tpl["models"][0];
+        let efforts2: Vec<&str> = m2["supported_reasoning_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["effort"].as_str())
+            .collect();
+        assert!(efforts2.contains(&"ultra"));
+        assert!(efforts2.contains(&"persistent"));
+        assert_eq!(
+            m2["model_messages"]["persistent_instructions"],
+            "custom persistent instructions"
+        );
+    }
+
+    #[test]
+    fn ws_absorb_event_extracts_response_id_and_terminal_state() {
+        let mut usage = TokenUsage::default();
+        let mut billed = None;
+        let mut cache_saved = None;
+        let mut status = 200;
+        let mut failure = None;
+
+        let (done1, id1) = ws_absorb_event(
+            r#"{"type":"response.created","response":{"id":"resp_123"}}"#,
+            &mut usage,
+            &mut billed,
+            &mut cache_saved,
+            &mut status,
+            &mut failure,
+        );
+        assert!(!done1);
+        assert_eq!(id1.as_deref(), Some("resp_123"));
+
+        let (done2, id2) = ws_absorb_event(
+            r#"{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":10,"output_tokens":4}}}"#,
+            &mut usage,
+            &mut billed,
+            &mut cache_saved,
+            &mut status,
+            &mut failure,
+        );
+        assert!(done2);
+        assert_eq!(id2.as_deref(), Some("resp_123"));
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 4);
     }
 
     #[test]

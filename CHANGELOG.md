@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-22
+
+### Added
+- Codex `persistent` mode support: `GET /v1/models?client_version=...` exposes
+  `effort: "persistent"`, `persistent_instructions`, and
+  `persistent_turn_budget` for `max`-capable models, preserves `ultra` and
+  `persistent` levels from operator `codex_model_catalog` templates, and
+  enables `support_verbosity` on `gpt-6*` models.
+- Automatic `reasoning.effort` adaptation (`adapt_reasoning_effort` /
+  `adapt_request`) so Codex client-only extended tiers (`persistent`, `ultra`)
+  gracefully fall back to the highest effort level supported by the upstream
+  model instead of failing with HTTP 400.
+- Persistent multi-turn `ws:/responses` WebSocket connections: `pump_ws_responses`
+  keeps connections open across multiple `response.create` turns, records each
+  turn independently, pins `response:{id}` sticky sessions, and applies the
+  same Codex request adapters as HTTP `POST /v1/responses`.
+- Gemini `thinkingConfig` (`thinkingLevel` and `thinkingBudget`) mapping to
+  OpenAI `reasoning_effort`, plus Gemini `thought: true` part and
+  `thoughtsTokenCount` translation on JSON and streaming responses (filtering
+  thought parts when replayed in follow-up turns).
+
 ## [1.7.0] - 2026-12-15
 
 ### Added

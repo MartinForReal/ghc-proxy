@@ -96,9 +96,7 @@ pub async fn run(starting: Config, claudecode_flag: bool) -> Option<Outcome> {
             _ => return cancelled(),
         };
 
-        let custom_path = profiles
-            .get(&entry.name)
-            .and_then(|p| p.token_file.clone());
+        let custom_path = profiles.get(&entry.name).and_then(|p| p.token_file.clone());
         let token = match auth::resolve_profile_github_token(
             &client,
             &entry.name,
